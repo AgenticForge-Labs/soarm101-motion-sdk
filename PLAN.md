@@ -14,8 +14,8 @@ Current priorities include attended qualification of STOP/HOLD and watchdog beha
 
 ## Safety caveats
 
-- Servo STOP/HOLD is **not a safety-rated emergency stop**. On 2026-10-11 an acknowledged software STOP was followed by about 18.4° of further elbow motion, and the trial that had reported a pass was revoked as a STOP qualification. That failure is unresolved; its full record is in [docs/plan-history.md](docs/plan-history.md) and [docs/feetech-stop-protocol-investigation.md](docs/feetech-stop-protocol-investigation.md).
-- A later attended single-joint 2°/s pan STOP is narrower evidence, not a universal braking guarantee. No physical result for the multi-joint Overhead STOP has been recorded.
+- Servo STOP/HOLD is **not a safety-rated emergency stop**. On 2026-10-11 an acknowledged software STOP was followed by about 18.4° of further elbow motion, and that trial's reported pass was revoked. Records: [docs/plan-history.md](docs/plan-history.md) and [docs/feetech-stop-protocol-investigation.md](docs/feetech-stop-protocol-investigation.md).
+- After the STOP correction, attended single trials passed on 2026-10-12: a [slow pan](docs/physical-stop-short-trial-20261012.md) and a [6°/s, 30°/s² multi-joint Overhead interruption](docs/physical-stop-overhead-20261012.md). They do not cover other speeds, directions, loads or fault conditions, and are not a universal braking guarantee.
 - Fail closed on incomplete or unverified HOLD, never auto-resume or auto-rearm, and keep a physical power cutoff reachable.
 - The configured 100/1000 host envelope is a characterization ceiling, not a recommended physical speed.
 - Model Z=0 is not a measured table. Physical +Z and table height must come from calibration and measurement, not from model FK.

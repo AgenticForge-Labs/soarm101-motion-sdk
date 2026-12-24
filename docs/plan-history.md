@@ -18,6 +18,8 @@ Verified PR states (read-only `gh pr view`, 2026-12-23):
 - #94 MERGED 2026-10-21. It is the README cleanup only ("make SO-ARM101 README a public-facing user guide"). The "PR #94" physical milestone named in the history was never that implementation.
 - #97 MERGED 2026-10-31. Its merged title is "Add asset catalog and supervised simulation replay."
 
+The Draft #90 record says no physical Overhead STOP result exists. One was recorded later that day: see [physical-stop-overhead-20261012.md](physical-stop-overhead-20261012.md).
+
 ---
 
 ## Historical implementation plans and qualification records
