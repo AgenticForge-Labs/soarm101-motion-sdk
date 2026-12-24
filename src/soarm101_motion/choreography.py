@@ -303,7 +303,9 @@ def preflight_choreography(
     actual = arm.get_joint_positions().positions
     entry = dict(zip(ARM_JOINTS, pattern.frames[0].joints_rad, strict=True))
     start_error = max(abs(float(actual[name]) - entry[name]) for name in ARM_JOINTS)
-    if start_error > policy.max_start_error_rad:
+    # The controller applies its own start tolerance at play time, where a refusal
+    # counts as a failed motion and ends the session. Refuse here instead.
+    if start_error > min(policy.max_start_error_rad, arm.config.joint_position_tolerance_rad):
         raise PermissionError("measured start differs from approved choreography entry")
     gripper = float(arm.tool.get_position())
     if not math.isfinite(gripper) or not 0 <= gripper <= 1:

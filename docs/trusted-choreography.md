@@ -112,9 +112,8 @@ refused with 409.
   acceleration and command-step validators at the lower of the pinned and configured
   limits is used; otherwise the program is untouched. The gripper is never written.
 - The arm is left partway along the path, holding. The next program's start check
-  will refuse (a start outside the entry tolerance is refused, and one only just
-  inside the preflight tolerance but outside the controller's own is refused by the
-  SDK as a failed attempt with the usual STOP), so bring the arm back with a pinned
+  will refuse it if it is outside the entry tolerance (the smaller of the policy's
+  and the controller's own), without a STOP, so bring the arm back with a pinned
   joint target first: it plans from the measured pose.
 - Evidence is simulation only. Whether a physical arm decelerates as commanded,
   and how far it coasts, has not been measured.

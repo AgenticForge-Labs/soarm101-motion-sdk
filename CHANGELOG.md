@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Refuse a pinned program in preflight when the measured start is outside the
+  controller's own position tolerance. Previously a start inside the policy's
+  tolerance but outside the controller's passed preflight, failed at play time
+  and ended the session with a STOP.
 - Add a trusted-host soft cancel (`POST /v1/trusted/cancel`, issue #112): an
   in-flight pinned choreography or joint target decelerates to a hold along its
   already-validated path and the SDK session stays usable. Replies report
