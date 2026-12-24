@@ -13,7 +13,7 @@ import time
 import uuid
 from pathlib import Path
 from math import pi
-from typing import TYPE_CHECKING, Callable, Mapping
+from typing import TYPE_CHECKING, Callable, Mapping, cast
 
 import numpy as np
 
@@ -39,6 +39,7 @@ from soarm101_motion.workstation import WorkstationProfileStore
 if TYPE_CHECKING:
     from soarm101_motion.config import SOARM101Config
     from soarm101_motion.broker import AgentMotionRates
+    from soarm101_motion.tools import SO101Gripper
 
 
 # An acknowledged software STOP must not mean merely that a goal write
@@ -471,7 +472,7 @@ class SDKAgentExecutor:
                     self._verified_physical_stop = bool(
                         result.get("completed")
                         and result.get("holding")
-                        and result.get("post_stop_stability", {}).get("verified")
+                        and cast("Mapping[str, object]", result.get("post_stop_stability", {})).get("verified")
                     )
             except BaseException as exc:
                 # Never re-open a silently disconnected/faulted transport on
@@ -544,7 +545,7 @@ class SDKAgentExecutor:
                         "sleep", "sleep_up", "stop",
                     }
                     result["actions"] = {
-                        k: v for k, v in result["actions"].items()
+                        k: v for k, v in cast("Mapping[str, object]", result["actions"]).items()
                         if k in allowed
                     }
                     result["authority"] = self._authority.status()
@@ -712,7 +713,7 @@ class SDKAgentExecutor:
                 "robot_id": self.robot_id,
                 "calibration_id": calibration_id,
                 **state,
-                "gripper": float(arm.tool.get_position()),
+                "gripper": float(cast("SO101Gripper", arm.tool).get_position()),
                 "physical_height_mm": height,
                 "workspace_height_error": error,
             }
@@ -816,10 +817,10 @@ class SDKAgentExecutor:
             frame = request.get("frame", "world")
             if frame not in ("world", "tool"):
                 raise ValueError("frame must be 'world' or 'tool'")
-            delta = [self._number(request, axis) for axis in ("x_mm", "y_mm", "z_mm")]
+            delta_mm = [self._number(request, axis) for axis in ("x_mm", "y_mm", "z_mm")]
             current = arm.get_position()
             target = relative_target_pose(
-                current, translation_m=np.asarray(delta, dtype=float) / 1000.0,
+                current, translation_m=np.asarray(delta_mm, dtype=float) / 1000.0,
                 frame=frame,
             )
             decision = evaluate_agent_jog(
@@ -847,11 +848,11 @@ class SDKAgentExecutor:
                 "final_positions": result.final_positions, "message": result.message,
             }
         if action == "gripper":
-            target = self._text(request, "target")
-            if target not in ("open", "close"):
+            gripper_target = self._text(request, "target")
+            if gripper_target not in ("open", "close"):
                 raise ValueError("gripper target must be 'open' or 'close'")
-            closed = float(arm.get_sleep_gripper_position())
-            position = closed if target == "close" else 1.0 - closed
+            closed = float(cast("float", arm.get_sleep_gripper_position()))
+            position = closed if gripper_target == "close" else 1.0 - closed
             arm.enable()
             result = SDK_CAPABILITIES.dispatch(
                 "move_gripper", arm, {"position": position, **rates}
@@ -861,7 +862,7 @@ class SDKAgentExecutor:
                 raise RuntimeError("gripper command did not complete successfully")
             return {
                 "accepted": result.accepted, "completed": result.completed,
-                "action": "gripper", "target": target,
+                "action": "gripper", "target": gripper_target,
                 "normalized_target": position, "holding": True,
                 "authority": authority, "final_positions": result.final_positions,
                 "message": result.message,

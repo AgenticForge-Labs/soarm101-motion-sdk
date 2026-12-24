@@ -30,13 +30,15 @@ import re
 import threading
 import time
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 from soarm101_motion.constants import ARM_JOINTS
 from soarm101_motion.hardware import SimulationBackend
 from soarm101_motion.safety import validate_workspace_path_from_measured_start
 
 if TYPE_CHECKING:
+    from soarm101_motion.arm import SOARM101
+    from soarm101_motion.tools import SO101Gripper
     from soarm101_motion.broker_sdk import SDKAgentExecutor
     from soarm101_motion.broker_watchdog import BrokerWatchdog
     from soarm101_motion.choreography import ChoreographyPolicy
@@ -167,7 +169,7 @@ class LiveJointStream:
         self._hi: list[float] = []
         self._done = threading.Event()
         self._thread: threading.Thread | None = None
-        self._arm = None
+        self._arm: SOARM101 | None = None
         self._position: list[float] = []
         self._velocity = [0.0] * len(ARM_JOINTS)
         self._slew_limited = False
@@ -218,7 +220,7 @@ class LiveJointStream:
                 raise PermissionError("healthy, connected and stationary SDK state required")
             if not simulation and not state.torque_enabled:
                 raise PermissionError("operator must already enable physical torque HOLD")
-            if arm.tool.is_moving:
+            if cast("SO101Gripper", arm.tool).is_moving:
                 raise PermissionError("tool is already moving; live stream never commands the gripper")
             actual = arm.get_joint_positions().positions
             start = [float(actual[name]) for name in ARM_JOINTS]
@@ -393,7 +395,8 @@ class LiveJointStream:
         # Hard clamp to the widened bounds; a joint outside the envelope is slewed
         # inward by the limiter rather than snapped to the envelope edge.
         positions = [min(hi, max(lo, s[0])) for s, lo, hi in zip(steps, self._lo, self._hi, strict=True)]
-        executor, watchdog, arm = self.executor, self.watchdog, self._arm
+        executor, watchdog = self.executor, self.watchdog
+        arm = cast("SOARM101", self._arm)
         if not executor._dispatch_lock.acquire(timeout=0.5):
             return  # another request holds the lock; try again next tick
         try:
@@ -431,9 +434,10 @@ class LiveJointStream:
             # A STOP that landed since the last tick already latched HOLD.
             self.executor._require_active()
             self.watchdog.check()
-            self._arm.stop_joint_stream(hold=True)
+            arm = cast("SOARM101", self._arm)
+            arm.stop_joint_stream(hold=True)
             # A fault while settling raises into _run's failure path (STOP).
-            settled = wait_until_settled(self.executor, self.watchdog, self._arm)
+            settled = wait_until_settled(self.executor, self.watchdog, arm)
         with self._lock:
             self._settled = settled
             self._closed_reason = "closed"

@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Sequence
 
 import numpy as np
+from numpy.typing import NDArray
 
 from soarm101_motion.workspace import WorkspaceCalibration
 
@@ -207,8 +208,8 @@ def evaluate_agent_jog(
     workspace: WorkspaceCalibration,
     *,
     active_calibration_id: str,
-    current_model_position_m: Sequence[float],
-    delta_model_m: Sequence[float],
+    current_model_position_m: Sequence[float] | NDArray[np.float64],
+    delta_model_m: Sequence[float] | NDArray[np.float64],
 ) -> AgentJogDecision:
     """Apply the bounded agent-jog policy using measured physical workspace height.
 

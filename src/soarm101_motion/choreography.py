@@ -20,7 +20,7 @@ import threading
 import time
 from dataclasses import dataclass
 from math import radians
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
 
@@ -41,6 +41,7 @@ if TYPE_CHECKING:
     from soarm101_motion.arm import SOARM101
     from soarm101_motion.broker_sdk import SDKAgentExecutor
     from soarm101_motion.broker_watchdog import BrokerWatchdog
+    from soarm101_motion.tools import SO101Gripper
 
 
 def _require_choreography_authority(executor: SDKAgentExecutor, arm) -> None:
@@ -298,7 +299,7 @@ def preflight_choreography(
         raise PermissionError("a live joint stream is open; close it before running a program")
     if not simulation and not state.torque_enabled:
         raise PermissionError("physical choreography requires existing human torque HOLD")
-    if arm.tool.is_moving:
+    if cast("SO101Gripper", arm.tool).is_moving:
         raise PermissionError("tool is already moving; choreography never commands gripper")
     actual = arm.get_joint_positions().positions
     entry = dict(zip(ARM_JOINTS, pattern.frames[0].joints_rad, strict=True))
@@ -307,7 +308,7 @@ def preflight_choreography(
     # counts as a failed motion and ends the session. Refuse here instead.
     if start_error > min(policy.max_start_error_rad, arm.config.joint_position_tolerance_rad):
         raise PermissionError("measured start differs from approved choreography entry")
-    gripper = float(arm.tool.get_position())
+    gripper = float(cast("SO101Gripper", arm.tool).get_position())
     if not math.isfinite(gripper) or not 0 <= gripper <= 1:
         raise ValueError("invalid measured gripper state")
     trajectory = Trajectory(
@@ -419,7 +420,7 @@ def preflight_joint_target(
     )
     result = preflight_choreography(arm, path, internal_policy)
     trajectory = result.trajectory
-    trajectory.metadata["joint_target_revision"] = fresh.revision
+    cast("dict[str, Any]", trajectory.metadata)["joint_target_revision"] = fresh.revision
     return ChoreographyPreflight(
         fresh.name, fresh.revision, result.robot_id, result.calibration_id,
         result.duration_s, result.sample_count, result.start_error_rad,

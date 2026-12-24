@@ -7,7 +7,7 @@ import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Generic, Literal, TypeVar
+from typing import Generic, Literal, TypeVar, cast, overload
 
 import numpy as np
 from scipy.spatial.transform import Rotation, Slerp
@@ -1176,7 +1176,7 @@ class MotionController:
                     )
                     for name in ARM_JOINTS
                 }
-                margin_joint = min(margins, key=margins.get)
+                margin_joint = min(margins, key=cast("Callable[[str], float]", margins.get))
                 progress = (
                     float(np.dot(pose.position - start_pose.position, line_delta) / line_length_sq)
                     if line_length_sq > 1e-18
@@ -2228,7 +2228,7 @@ class MotionController:
                 1,
                 int(math.ceil(self.config.trajectory_feedback_interval_s * frequency)),
             )
-            previous_command = samples[0]
+            previous_command: Mapping[str, float] = samples[0]
             previous_actual = self.backend.read_joint_positions()
             self._publish_feedback(previous_actual)
             index = 0
@@ -2706,6 +2706,48 @@ class MotionController:
         # continue executing if the first best-effort stop failed.
         if hold:
             self.backend.stop()
+
+    @overload
+    def play_trajectory(
+        self,
+        trajectory: Trajectory,
+        *,
+        speed_scale: float = ...,
+        move_to_start: bool = ...,
+        tcp: Pose | None = ...,
+        gripper_speed_raw: int | None = ...,
+        gripper_acceleration_raw: int | None = ...,
+        wait: Literal[True] = ...,
+        joint_only: bool = ...,
+    ) -> MotionResult: ...
+
+    @overload
+    def play_trajectory(
+        self,
+        trajectory: Trajectory,
+        *,
+        speed_scale: float = ...,
+        move_to_start: bool = ...,
+        tcp: Pose | None = ...,
+        gripper_speed_raw: int | None = ...,
+        gripper_acceleration_raw: int | None = ...,
+        wait: Literal[False],
+        joint_only: bool = ...,
+    ) -> MotionHandle[MotionResult]: ...
+
+    @overload
+    def play_trajectory(
+        self,
+        trajectory: Trajectory,
+        *,
+        speed_scale: float = ...,
+        move_to_start: bool = ...,
+        tcp: Pose | None = ...,
+        gripper_speed_raw: int | None = ...,
+        gripper_acceleration_raw: int | None = ...,
+        wait: bool,
+        joint_only: bool = ...,
+    ) -> MotionResult | MotionHandle[MotionResult]: ...
 
     def play_trajectory(
         self,

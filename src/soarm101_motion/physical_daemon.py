@@ -15,6 +15,7 @@ import secrets
 import signal
 import threading
 from pathlib import Path
+from typing import Any, cast
 
 from soarm101_motion.agent_control import AgentAuthorityStore
 from soarm101_motion.broker import (
@@ -36,7 +37,7 @@ def _heartbeat_loop(watchdog, stopped: threading.Event) -> None:
             return
 
 
-def _load_config(path: Path) -> dict[str, object]:
+def _load_config(path: Path) -> dict[str, Any]:
     config = json.loads(path.read_text(encoding="utf-8"))
     required = {"physical", "robot_id", "port", "calibration_id", "lease_path",
                 "operator_choreography_only",
@@ -68,10 +69,11 @@ def _load_config(path: Path) -> dict[str, object]:
 
 
 def _preflight(executor: SDKAgentExecutor, robot_id: str, calibration_id: str,
-               authority: AgentAuthorityStore, *, require_hold: bool = True) -> dict[str, object]:
+               authority: AgentAuthorityStore | None, *, require_hold: bool = True) -> dict[str, object]:
     """Connect/read only, then require exact identity, lease and sensed HOLD."""
     if not getattr(executor, "operator_choreography_only", False):
-        authority.require(robot_id=robot_id, calibration_id=calibration_id)
+        cast("AgentAuthorityStore", authority).require(
+            robot_id=robot_id, calibration_id=calibration_id)
     executor.execute("state", {})  # Opens the single bound session, read only.
     arm = executor._session
     if arm is None:
@@ -89,7 +91,7 @@ def _preflight(executor: SDKAgentExecutor, robot_id: str, calibration_id: str,
             "robot_id": robot_id, "calibration_id": calibration_id}
 
 
-def _make_executor(config: dict[str, object], *, authority: AgentAuthorityStore,
+def _make_executor(config: dict[str, Any], *, authority: AgentAuthorityStore | None,
                    executor_factory=None, start_tolerance_rad: float | None = None):
     default_tolerance = SOARM101Config().joint_position_tolerance_rad
     sdk_config = SOARM101Config(
@@ -131,7 +133,7 @@ def _shutdown_supervisor(service, executor) -> None:
         )
 
 
-def serve(config: dict[str, object], *, executor_factory=None) -> int:
+def serve(config: dict[str, Any], *, executor_factory=None) -> int:
     """Serve one selected physical robot. executor_factory is for offline tests."""
     state_dir = Path(str(config["state_dir"])).resolve()
     state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -158,7 +160,7 @@ def serve(config: dict[str, object], *, executor_factory=None) -> int:
         authority = (None if operator_only else
                      AgentAuthorityStore(Path(str(config["lease_path"]))))
         if not operator_only:
-            authority.require(robot_id=str(config["robot_id"]),
+            cast("AgentAuthorityStore", authority).require(robot_id=str(config["robot_id"]),
                               calibration_id=str(config["calibration_id"]))
         broker_token = secrets.token_urlsafe(32)
         trusted_token = secrets.token_urlsafe(32)

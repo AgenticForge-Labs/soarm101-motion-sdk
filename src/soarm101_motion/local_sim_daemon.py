@@ -16,6 +16,7 @@ import time
 import urllib.error
 import urllib.request
 from pathlib import Path
+from typing import TYPE_CHECKING, Any, Mapping, cast
 
 from soarm101_motion.broker import (
     AgentMotionRates,
@@ -28,6 +29,9 @@ from soarm101_motion.capability_profile import CapabilityProfile
 from soarm101_motion.config import SOARM101Config
 from soarm101_motion.broker import BrokerResponse
 from http import HTTPStatus
+
+if TYPE_CHECKING:
+    from soarm101_motion.broker_watchdog import BrokerWatchdog
 
 
 DEFAULT_STATE_DIR = Path.home() / ".local" / "state" / "soarm101" / "sim-daemon"
@@ -60,7 +64,7 @@ def _proc_identity(pid: int) -> tuple[int, str]:
     return start_ticks, cmdline
 
 
-def _owned(record: dict[str, object], state_dir: Path) -> bool:
+def _owned(record: dict[str, Any], state_dir: Path) -> bool:
     try:
         pid = int(record["pid"])
         ticks, cmdline = _proc_identity(pid)
@@ -89,7 +93,7 @@ def _request(port: int, token: str, path: str, *, method: str = "GET",
         return json.loads(response.read())
 
 
-def _read_record(state_dir: Path) -> tuple[dict[str, object], str]:
+def _read_record(state_dir: Path) -> tuple[dict[str, Any], str]:
     record_path, token_path = _paths(state_dir)
     record = json.loads(record_path.read_text())
     token = token_path.read_text().strip()
@@ -238,7 +242,7 @@ def _serve(state_dir: Path, port: int, trusted_choreography: Path | None = None)
         """Keep watchdog heartbeat host-owned even though health is queryable."""
 
         def dispatch(self, method: str, path: str,
-                     payload: dict[str, object] | None = None) -> BrokerResponse:
+                     payload: Mapping[str, object] | None = None) -> BrokerResponse:
             if method.upper() == "POST" and path == "/v1/supervisor/heartbeat":
                 return BrokerResponse(HTTPStatus.FORBIDDEN, {
                     "ok": False, "error": "watchdog heartbeat is host-managed",
@@ -262,19 +266,19 @@ def _serve(state_dir: Path, port: int, trusted_choreography: Path | None = None)
         choreography_catalog=choreography_catalog,
     )
     server = RobotBrokerHTTPServer(("127.0.0.1", port), service)
-    service.watchdog.start()
+    cast("BrokerWatchdog", service.watchdog).start()
     # Bind the watchdog to the persistent simulated SDK session before heartbeats.
     if service.dispatch("GET", "/v1/state").status != 200:
         executor.close()
         server.server_close()
         return 1
-    service.watchdog.heartbeat()
+    cast("BrokerWatchdog", service.watchdog).heartbeat()
     heartbeat_done = threading.Event()
 
     def heartbeat_loop() -> None:
         while not heartbeat_done.wait(WATCHDOG_TIMEOUT_S / 4):
             try:
-                service.watchdog.heartbeat()
+                cast("BrokerWatchdog", service.watchdog).heartbeat()
             except Exception:
                 return
 
@@ -297,9 +301,9 @@ def _serve(state_dir: Path, port: int, trusted_choreography: Path | None = None)
         stopping.set()
         heartbeat_done.set()
         heartbeat.join(timeout=2)
-        if service.watchdog.status["state"] == "watching":
+        if cast("BrokerWatchdog", service.watchdog).status["state"] == "watching":
             service._watchdog_trip("local simulation daemon shutting down")
-        service.watchdog.close()
+        cast("BrokerWatchdog", service.watchdog).close()
         executor.close()
         server.server_close()
         record_path.unlink(missing_ok=True)
