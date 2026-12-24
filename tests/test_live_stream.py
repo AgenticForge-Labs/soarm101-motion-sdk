@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import json
 import math
 import random
@@ -444,3 +445,86 @@ def test_ended_reason_distinguishes_open_closed_and_failed(host):
     service.dispatch_trusted_host("POST", "/v1/trusted/stop", {"request_id": "s"})
     assert wait_for(lambda: stream.error is not None)
     assert stream.status()["ended_reason"] == "failed"
+
+
+# -- settled end-of-stream and stream feedback ----------------------------------------------
+def test_close_waits_for_the_servos_to_settle_so_a_program_can_follow(host):
+    service, executor, envelope, program, _origin = host
+    backend = executor._session.backend
+    backend.realtime = True  # make the settle poll behave like hardware
+    until = [0.0]
+    real_stop, real_state = backend.stop, backend.get_hardware_state
+    backend.stop = lambda: (real_stop(), until.__setitem__(0, time.monotonic() + 0.3))[0]
+    backend.get_hardware_state = lambda: dataclasses.replace(
+        real_state(), moving=time.monotonic() < until[0])
+    assert open_stream(service, envelope).status == 200
+    assert service.dispatch_trusted_host("GET", "/v1/trusted/stream", {}).body["result"]["settled"] is None
+    closed = post(service, "close", request_id="settle-close")
+    assert closed.status == 200 and closed.body["result"]["settled"] is True
+    ran = service.dispatch_trusted_host("POST", "/v1/trusted/choreography", {
+        "request_id": "right-after", "name": "nod", "revision": program.revision})
+    assert ran.status == 200, ran.body
+    assert ran.body["result"]["settled"] is True
+
+
+def test_a_stream_that_never_settles_closes_with_settled_false_and_no_stop(host):
+    service, executor, envelope, _program, _origin = host
+    backend = executor._session.backend
+    backend.realtime = True
+    real_state = backend.get_hardware_state
+    assert open_stream(service, envelope).status == 200
+    backend.get_hardware_state = lambda: dataclasses.replace(real_state(), moving=True)
+    started = time.monotonic()
+    closed = post(service, "close", request_id="never")
+    assert closed.status == 200, closed.body
+    assert closed.body["result"]["settled"] is False and closed.body["result"]["error"] is None
+    assert time.monotonic() - started < 6.0
+    assert service.watchdog.status["state"] != "stopped"
+
+
+def test_a_fault_while_the_stream_settles_is_a_stop(host):
+    service, executor, envelope, _program, _origin = host
+    backend = executor._session.backend
+    real_stop, real_state = backend.stop, backend.get_hardware_state
+    flag = [False]
+    backend.stop = lambda: (real_stop(), flag.__setitem__(0, True))[0]
+    backend.get_hardware_state = lambda: dataclasses.replace(
+        real_state(), faulted=flag[0], fault_message="servo fault")
+    assert open_stream(service, envelope).status == 200
+    assert post(service, "close", request_id="faulty").status == 409
+    assert service.watchdog.status["state"] == "stopped"
+
+
+def test_feedback_is_null_then_reports_slew_limiting_and_tracking_error(tmp_path, monkeypatch):
+    monkeypatch.setattr(LiveJointStream, "_run", lambda self: None)  # drive the ticks by hand
+    with build_host(tmp_path) as (service, executor, envelope, _program, _origin):
+        assert open_stream(service, envelope).status == 200
+        stream, arm = service._live_stream, executor._session
+        status = stream.status()
+        assert status["slew_limited"] is False and status["tracking_error_rad"] is None
+        monkeypatch.setattr(arm, "get_joint_positions",
+                            lambda *a, **k: pytest.fail("feedback must not read the bus"))
+        far = list(envelope.center_rad)
+        far[ARM_JOINTS.index("wrist_flex")] += 6 * DEG
+        stream._tick(far)  # 20 Hz at 500 deg/s^2 cannot reach 6 deg in one tick
+        status = stream.status()
+        assert status["slew_limited"] is True
+        assert status["tracking_error_rad"] == pytest.approx(0.0, abs=1e-9)
+        assert stream.set_offsets([0.0, 0.0, 0.0, 6 * DEG, 0.0])["slew_limited"] is True
+        for _ in range(200):
+            stream._tick(far)
+        assert stream.status()["slew_limited"] is False
+        reply = stream.set_offsets([0.0, 0.0, 0.0, 6 * DEG, 0.0])
+        assert reply["slew_limited"] is False and reply["tracking_error_rad"] is not None
+        # The measured positions the guarded stream returns drive the error.
+        real = arm.stream_joint_target
+
+        def lagging(positions, **kwargs):
+            result = real(positions, **kwargs)
+            measured = dict(result.final_positions)
+            measured["wrist_flex"] = positions["wrist_flex"] - 0.01
+            return dataclasses.replace(result, final_positions=measured)
+
+        monkeypatch.setattr(arm, "stream_joint_target", lagging)
+        stream._tick(far)
+        assert stream.status()["tracking_error_rad"] == pytest.approx(0.01)

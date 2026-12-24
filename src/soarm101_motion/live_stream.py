@@ -50,6 +50,7 @@ CLOSE_TIMEOUT_S = 6.0  # minimum; the real close timeout follows the pinned rate
 _CLOSE_MARGIN_S = 2.0
 _CLOSE_SLOWNESS_FACTOR = 2.0  # the tick loop can run slower than its period
 _AT_CENTRE_RAD = 1e-3
+_SLEW_LIMITED_RAD = 1e-3
 _ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$")
 _REV = re.compile(r"^sha256:[0-9a-f]{64}$")
 # Stay under the SDK's own 1.001 tolerance on speed/acceleration.
@@ -169,6 +170,9 @@ class LiveJointStream:
         self._arm = None
         self._position: list[float] = []
         self._velocity = [0.0] * len(ARM_JOINTS)
+        self._slew_limited = False
+        self._tracking_error: float | None = None
+        self._settled: bool | None = None
         self._speed = self._acceleration = 0.0
         self._opened_at = 0.0
         self._samples = 0
@@ -298,7 +302,9 @@ class LiveJointStream:
             self._offsets = values
             self._setpoint_at = time.monotonic()
             self._clamped += int(clamped)
-        return {"active": True, "clamped": clamped}
+            feedback = {"slew_limited": self._slew_limited,
+                        "tracking_error_rad": self._tracking_error}
+        return {"active": True, "clamped": clamped, **feedback}
 
     def _ended_reason(self) -> str | None:
         if self.error is not None:
@@ -314,6 +320,9 @@ class LiveJointStream:
                 "revision": self.envelope.revision, "samples": self._samples,
                 "clamped_setpoints": self._clamped, "error": self.error,
                 "stop": self.stop_outcome, "ended_reason": self._ended_reason(),
+                "slew_limited": self._slew_limited,
+                "tracking_error_rad": self._tracking_error,
+                "settled": self._settled,
                 "position_rad": dict(zip(ARM_JOINTS, self._position, strict=False)),
             }
 
@@ -324,9 +333,12 @@ class LiveJointStream:
             distance = max((abs(p - c) for p, c in
                             zip(self._position, self.envelope.center_rad, strict=False)), default=0.0)
             velocity = max((abs(v) for v in self._velocity), default=0.0)
+        from soarm101_motion.choreography import SETTLE_TIMEOUT_S
+
         thread = self._thread
         if thread is not None and not self._done.is_set():
             timeout = close_timeout_s(distance, velocity, self._speed, self._acceleration)
+            timeout += SETTLE_TIMEOUT_S  # the end-of-stream settle poll
             thread.join(timeout=timeout)
         if thread is not None and thread.is_alive():
             self._fail(TimeoutError("live stream did not return to centre in time"))
@@ -389,9 +401,15 @@ class LiveJointStream:
             watchdog.check()
             executor._assert_session_identity(arm)
             _require_choreography_authority(executor, arm)
-            arm.stream_joint_target(dict(zip(ARM_JOINTS, positions, strict=True)))
+            result = arm.stream_joint_target(dict(zip(ARM_JOINTS, positions, strict=True)))
         finally:
             executor._dispatch_lock.release()
+        # Feedback uses the measured positions the guarded stream already returned;
+        # no extra bus reads.
+        measured = result.final_positions
+        tracking = (max(abs(p - float(measured[name])) for p, name in zip(positions, ARM_JOINTS, strict=True))
+                    if all(name in measured for name in ARM_JOINTS) else None)
+        limited = max(abs(p - t) for p, t in zip(positions, target, strict=True)) > _SLEW_LIMITED_RAD
         with self._lock:
             self._velocity = [(new - old) / dt for new, old in zip(positions, self._position, strict=True)]
             self._position = positions
@@ -403,11 +421,18 @@ class LiveJointStream:
                         zip(positions, self._lo, self.envelope.center_rad,
                             self.envelope.max_offset_rad, strict=True)]
             self._samples += 1
+            self._slew_limited = limited
+            self._tracking_error = tracking
 
     def _finish(self) -> None:
+        from soarm101_motion.choreography import wait_until_settled
+
         with self.executor._dispatch_lock:
             self._arm.stop_joint_stream(hold=True)
+            # A fault while settling raises into _run's failure path (STOP).
+            settled = wait_until_settled(self.executor, self.watchdog, self._arm)
         with self._lock:
+            self._settled = settled
             self._closed_reason = "closed"
 
     def _fail(self, exc: BaseException) -> None:
