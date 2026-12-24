@@ -46,7 +46,10 @@ LIVE_STREAM_HZ = 20.0
 SETPOINT_TIMEOUT_S = 0.6
 MAX_SESSION_S = 3600.0
 MAX_ENVELOPE_RAD = math.radians(15.0)
-CLOSE_TIMEOUT_S = 6.0
+CLOSE_TIMEOUT_S = 6.0  # minimum; the real close timeout follows the pinned rates
+_CLOSE_MARGIN_S = 2.0
+_CLOSE_SLOWNESS_FACTOR = 2.0  # the tick loop can run slower than its period
+_AT_CENTRE_RAD = 1e-3
 _ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$")
 _REV = re.compile(r"^sha256:[0-9a-f]{64}$")
 # Stay under the SDK's own 1.001 tolerance on speed/acceleration.
@@ -110,6 +113,28 @@ def _revision(name, robot_id, calibration_id, center_rad, max_offset_rad) -> str
     ).hexdigest()
 
 
+def close_timeout_s(distance_rad: float, velocity_rad_s: float,
+                    max_speed: float, max_acceleration: float) -> float:
+    """Finite upper estimate of the time to return to centre at the pinned rates.
+
+    Mirrors :func:`slew_step`: accelerate to the margined cruise speed, cruise,
+    brake, then the exponential approach tail down to the "at centre" distance.
+    The result never drops below ``CLOSE_TIMEOUT_S``.
+    """
+    speed = max_speed * _RATE_MARGIN
+    acceleration = max_acceleration * _RATE_MARGIN * _BRAKE_MARGIN
+    # Motion already under way needs room to brake before it can turn around.
+    distance = abs(distance_rad) + velocity_rad_s * velocity_rad_s / (2.0 * acceleration)
+    tail_start = min(distance, speed / _APPROACH_GAIN_PER_S)
+    tail = (math.log(tail_start / _AT_CENTRE_RAD) / _APPROACH_GAIN_PER_S
+            if tail_start > _AT_CENTRE_RAD else 0.0)
+    body = max(distance - tail_start, 0.0)
+    travel = (body / speed + speed / acceleration if body > speed * speed / acceleration
+              else 2.0 * math.sqrt(body / acceleration))
+    estimate = (travel + tail + abs(velocity_rad_s) / acceleration) * _CLOSE_SLOWNESS_FACTOR
+    return max(CLOSE_TIMEOUT_S, estimate + _CLOSE_MARGIN_S)
+
+
 def slew_step(position: float, velocity: float, target: float,
               max_speed: float, max_acceleration: float, dt: float) -> tuple[float, float]:
     """One acceleration-limited step toward ``target`` that can always stop in time."""
@@ -135,11 +160,16 @@ class LiveJointStream:
         self._offsets = [0.0] * len(ARM_JOINTS)
         self._setpoint_at = 0.0
         self._closing = False
+        self._expired = False
+        self._closed_reason: str | None = None
+        self._lo: list[float] = []
+        self._hi: list[float] = []
         self._done = threading.Event()
         self._thread: threading.Thread | None = None
         self._arm = None
         self._position: list[float] = []
         self._velocity = [0.0] * len(ARM_JOINTS)
+        self._speed = self._acceleration = 0.0
         self._opened_at = 0.0
         self._samples = 0
         self._clamped = 0
@@ -191,7 +221,7 @@ class LiveJointStream:
             error = max(abs(a - c) for a, c in zip(start, envelope.center_rad, strict=True))
             if error > policy.max_start_error_rad:
                 raise PermissionError("measured start is not at the pinned envelope centre")
-            self._check_workspace(arm)
+            self._check_workspace(arm, start)
             speed = min(math.radians(policy.max_speed_deg_s), arm.config.stream_joint_speed_limit)
             acceleration = min(math.radians(policy.max_acceleration_deg_s2),
                                arm.config.stream_joint_acceleration_limit)
@@ -208,6 +238,12 @@ class LiveJointStream:
                     frequency_hz=self.hz, max_speed=speed, max_acceleration=acceleration)
             self._arm = arm
             self._position = [float(baseline[name]) for name in ARM_JOINTS]
+            # Hard bounds: the envelope, widened just enough to contain the measured
+            # start. They only ever tighten toward the envelope (see _tick).
+            self._lo = [min(c - o, p) for p, c, o in
+                        zip(self._position, envelope.center_rad, envelope.max_offset_rad, strict=True)]
+            self._hi = [max(c + o, p) for p, c, o in
+                        zip(self._position, envelope.center_rad, envelope.max_offset_rad, strict=True)]
             self._offsets = [
                 max(-limit, min(limit, p - c)) for p, c, limit in
                 zip(self._position, envelope.center_rad, envelope.max_offset_rad, strict=True)]
@@ -217,10 +253,14 @@ class LiveJointStream:
         self._thread.start()
         return self.status()
 
-    def _check_workspace(self, arm) -> None:
+    def _check_workspace(self, arm, start: list[float]) -> None:
         center = self.envelope.center_rad
+        # The measured start first, then the path from it to the centre, then the envelope.
+        gap = max(abs(a - c) for a, c in zip(start, center, strict=True))
+        segments = max(1, math.ceil(gap / arm.config.workspace_check_step_rad))
+        samples = [{name: start[i] + (center[i] - start[i]) * k / segments
+                    for i, name in enumerate(ARM_JOINTS)} for k in range(segments + 1)]
         spans = [(-o, o) if o > 0 else (0.0,) for o in self.envelope.max_offset_rad]
-        samples = []
         for corner in itertools.product(*spans):
             for fraction in (0.0, 0.5, 1.0):
                 samples.append({name: center[i] + corner[i] * fraction
@@ -230,8 +270,13 @@ class LiveJointStream:
 
     # -- host calls ----------------------------------------------------------------
     @property
+    def running(self) -> bool:
+        """The sampling thread is still alive (even while recentring to end)."""
+        return self._thread is not None and not self._done.is_set()
+
+    @property
     def active(self) -> bool:
-        return self._thread is not None and not self._done.is_set() and not self._closing
+        return self.running and not self._closing and not self._expired
 
     def set_offsets(self, offsets_rad: list[float]) -> dict[str, object]:
         """Record the latest requested offsets (clamped to the envelope)."""
@@ -248,10 +293,19 @@ class LiveJointStream:
             clamped = clamped or bounded != float(value)
             values.append(bounded)
         with self._lock:
+            if self._closing or self._expired:
+                raise PermissionError("live stream is not active")
             self._offsets = values
             self._setpoint_at = time.monotonic()
             self._clamped += int(clamped)
         return {"active": True, "clamped": clamped}
+
+    def _ended_reason(self) -> str | None:
+        if self.error is not None:
+            return "failed"
+        if self._expired:
+            return "session_expired"
+        return self._closed_reason
 
     def status(self) -> dict[str, object]:
         with self._lock:
@@ -259,7 +313,7 @@ class LiveJointStream:
                 "active": self.active, "name": self.envelope.name,
                 "revision": self.envelope.revision, "samples": self._samples,
                 "clamped_setpoints": self._clamped, "error": self.error,
-                "stop": self.stop_outcome,
+                "stop": self.stop_outcome, "ended_reason": self._ended_reason(),
                 "position_rad": dict(zip(ARM_JOINTS, self._position, strict=False)),
             }
 
@@ -267,9 +321,13 @@ class LiveJointStream:
         """Return to the centre pose, end the SDK stream and hold."""
         with self._lock:
             self._closing = True
+            distance = max((abs(p - c) for p, c in
+                            zip(self._position, self.envelope.center_rad, strict=False)), default=0.0)
+            velocity = max((abs(v) for v in self._velocity), default=0.0)
         thread = self._thread
-        if thread is not None:
-            thread.join(timeout=CLOSE_TIMEOUT_S)
+        if thread is not None and not self._done.is_set():
+            timeout = close_timeout_s(distance, velocity, self._speed, self._acceleration)
+            thread.join(timeout=timeout)
         if thread is not None and thread.is_alive():
             self._fail(TimeoutError("live stream did not return to centre in time"))
             thread.join(timeout=2.0)
@@ -280,11 +338,13 @@ class LiveJointStream:
     # -- sampling thread ---------------------------------------------------------
     def _target(self, now: float) -> tuple[list[float], bool]:
         with self._lock:
-            offsets, stamp, closing = list(self._offsets), self._setpoint_at, self._closing
-        recentre = closing or now - stamp > self.setpoint_timeout_s or now - self._opened_at > self.max_session_s
+            if not self._expired and not self._closing and now - self._opened_at > self.max_session_s:
+                self._expired = True  # offsets are refused from here on
+            offsets, stamp = list(self._offsets), self._setpoint_at
+            ending = self._closing or self._expired
         centre = self.envelope.center_rad
-        if recentre:
-            return list(centre), closing
+        if ending or now - stamp > self.setpoint_timeout_s:
+            return list(centre), ending
         return [c + o for c, o in zip(centre, offsets, strict=True)], False
 
     def _run(self) -> None:
@@ -293,9 +353,9 @@ class LiveJointStream:
         try:
             while True:
                 due += period
-                target, closing = self._target(time.monotonic())
+                target, ending = self._target(time.monotonic())
                 self._tick(target)
-                if closing and self._at_centre():
+                if ending and self._at_centre():
                     self._finish()
                     return
                 delay = due - time.monotonic()
@@ -309,7 +369,7 @@ class LiveJointStream:
             self._done.set()
 
     def _at_centre(self) -> bool:
-        return all(abs(p - c) < 1e-3 and abs(v) < 0.02 for p, c, v in
+        return all(abs(p - c) < _AT_CENTRE_RAD and abs(v) < 0.02 for p, c, v in
                    zip(self._position, self.envelope.center_rad, self._velocity, strict=True))
 
     def _tick(self, target: list[float]) -> None:
@@ -318,8 +378,9 @@ class LiveJointStream:
         dt = 1.0 / self.hz
         steps = [slew_step(p, v, t, self._speed, self._acceleration, dt)
                  for p, v, t in zip(self._position, self._velocity, target, strict=True)]
-        positions = [min(c + o, max(c - o, s[0])) for s, c, o in
-                     zip(steps, self.envelope.center_rad, self.envelope.max_offset_rad, strict=True)]
+        # Hard clamp to the widened bounds; a joint outside the envelope is slewed
+        # inward by the limiter rather than snapped to the envelope edge.
+        positions = [min(hi, max(lo, s[0])) for s, lo, hi in zip(steps, self._lo, self._hi, strict=True)]
         executor, watchdog, arm = self.executor, self.watchdog, self._arm
         if not executor._dispatch_lock.acquire(timeout=0.5):
             return  # another request holds the lock; try again next tick
@@ -334,11 +395,20 @@ class LiveJointStream:
         with self._lock:
             self._velocity = [(new - old) / dt for new, old in zip(positions, self._position, strict=True)]
             self._position = positions
+            # Tighten monotonically toward the envelope as the joint moves inward.
+            self._hi = [max(c + o, min(hi, p)) for p, hi, c, o in
+                        zip(positions, self._hi, self.envelope.center_rad,
+                            self.envelope.max_offset_rad, strict=True)]
+            self._lo = [min(c - o, max(lo, p)) for p, lo, c, o in
+                        zip(positions, self._lo, self.envelope.center_rad,
+                            self.envelope.max_offset_rad, strict=True)]
             self._samples += 1
 
     def _finish(self) -> None:
         with self.executor._dispatch_lock:
             self._arm.stop_joint_stream(hold=True)
+        with self._lock:
+            self._closed_reason = "closed"
 
     def _fail(self, exc: BaseException) -> None:
         from soarm101_motion.simulated_replay import _stop_after_failure

@@ -769,7 +769,7 @@ class RobotBrokerService:
                     if (not isinstance(envelope, JointEnvelope)
                             or envelope.revision != payload.get("revision")):
                         raise PermissionError("unknown or stale operator-pinned envelope")
-                    if self._live_stream is not None and self._live_stream.active:
+                    if self._live_stream is not None and self._live_stream.running:
                         raise PermissionError("a live stream is already open")
                     candidate = LiveJointStream(self.executor, self.watchdog,
                                                 self._choreography_policy, envelope)

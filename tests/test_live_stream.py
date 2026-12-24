@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import math
 import random
@@ -18,7 +19,8 @@ from soarm101_motion.broker_sdk import SDKAgentExecutor
 from soarm101_motion.choreography import JointChoreography, JointFrame
 from soarm101_motion.config import SOARM101Config
 from soarm101_motion.constants import ARM_JOINTS
-from soarm101_motion.live_stream import JointEnvelope, slew_step
+from soarm101_motion import live_stream
+from soarm101_motion.live_stream import JointEnvelope, LiveJointStream, close_timeout_s, slew_step
 
 DEG = math.radians(1.0)
 OFFSETS = tuple(6 * DEG if name in {"shoulder_lift", "elbow_flex", "wrist_flex", "wrist_roll"} else 0.0
@@ -34,16 +36,18 @@ def wait_for(predicate, timeout=5.0):
     return predicate()
 
 
-@pytest.fixture
-def host(tmp_path):
+@contextlib.contextmanager
+def build_host(tmp_path, *, speed=50, accel=500, offsets=OFFSETS, shift=None):
+    """A simulated trusted host; ``shift`` moves the envelope centre off the measured start."""
     executor = SDKAgentExecutor(
         config=SOARM101Config(robot_id="so101"),
-        rates=AgentMotionRates(joint_speed_deg_s=50, joint_acceleration_deg_s2=500),
+        rates=AgentMotionRates(joint_speed_deg_s=speed, joint_acceleration_deg_s2=accel),
         simulation=True, simulation_actions=True,
     )
     executor.execute("state", {})
     origin = tuple(executor._session.get_joint_positions().positions[n] for n in ARM_JOINTS)
-    envelope = JointEnvelope.author("presence", "so101", "simulation", origin, OFFSETS)
+    centre = tuple(o + (shift[i] if shift else 0.0) for i, o in enumerate(origin))
+    envelope = JointEnvelope.author("presence", "so101", "simulation", centre, tuple(offsets))
     nod = list(origin)
     nod[ARM_JOINTS.index("wrist_flex")] += 3 * DEG
     program = JointChoreography.author(
@@ -52,14 +56,15 @@ def host(tmp_path):
     doc = {
         "policy": {"robot_id": "so101", "calibration_id": "simulation",
                    "allowed_revisions": [envelope.revision, program.revision],
-                   "max_speed_deg_s": 50, "max_acceleration_deg_s2": 500, "max_duration_s": 6},
+                   "max_speed_deg_s": speed, "max_acceleration_deg_s2": accel,
+                   "max_duration_s": 6, "max_start_error_rad": 0.05},
         "programs": [{"name": program.name, "robot_id": "so101", "calibration_id": "simulation",
                       "revision": program.revision,
                       "frames": [{"at_s": f.at_s, "joints_rad": list(f.joints_rad)}
                                  for f in program.frames]}],
         "envelopes": [{"name": envelope.name, "robot_id": "so101", "calibration_id": "simulation",
-                       "revision": envelope.revision, "center_rad": list(origin),
-                       "max_offset_rad": list(OFFSETS)}],
+                       "revision": envelope.revision, "center_rad": list(centre),
+                       "max_offset_rad": list(offsets)}],
     }
     path = tmp_path / "catalog.json"
     path.write_text(json.dumps(doc))
@@ -74,13 +79,19 @@ def host(tmp_path):
         yield service, executor, envelope, program, origin
     finally:
         stream = service._live_stream
-        if stream is not None and stream.active:
+        if stream is not None and stream.running:
             try:
                 stream.close()
             except Exception:
                 pass
         service.watchdog.close()
         executor.close()
+
+
+@pytest.fixture
+def host(tmp_path):
+    with build_host(tmp_path) as parts:
+        yield parts
 
 
 def post(service, route, **payload):
@@ -286,3 +297,150 @@ def test_repeating_a_finished_stop_returns_its_outcome_without_a_second_latch(ho
     assert trusted(service, "stop", request_id="once") == first
     assert calls == ["stop"]
     assert trusted(service, "stop", request_id="another").status == 409
+
+
+# -- start outside the envelope: slew, never snap -------------------------------------
+def drive_to_centre(tmp_path, monkeypatch, speed, accel, error, range_rad=0.0):
+    """Open a stream whose measured start is ``error`` off the centre; tick until at centre."""
+    monkeypatch.setattr(LiveJointStream, "_run", lambda self: None)  # drive the ticks by hand
+    pan = ARM_JOINTS.index("shoulder_pan")
+    shift = [0.0] * 5
+    shift[pan] = error  # centre is `error` away from where the arm really is
+    offsets = list(OFFSETS)
+    offsets[pan] = range_rad
+    with build_host(tmp_path, speed=speed, accel=accel, offsets=offsets, shift=shift) as parts:
+        service, executor, envelope, _program, origin = parts
+        assert open_stream(service, envelope).status == 200
+        stream, arm = service._live_stream, executor._session
+        dt = 1.0 / stream.hz
+        sent = []
+        original = arm.stream_joint_target
+        monkeypatch.setattr(arm, "stream_joint_target",
+                            lambda p, **k: (sent.append(dict(p)), original(p, **k))[1])
+        centre = list(envelope.center_rad)
+        stream._closing = True  # recentre and finish like a close
+        for count in range(3000):
+            stream._tick(list(centre))
+            if count >= 40 and stream._at_centre():  # keep sampling like the live thread does
+                break
+        else:
+            raise AssertionError("never reached the centre")
+        rows = [dict(zip(ARM_JOINTS, origin)), *sent]
+        speeds = [[(b[n] - a[n]) / dt for n in ARM_JOINTS] for a, b in zip(rows, rows[1:])]
+        accs = [[(b[i] - a[i]) / dt for i in range(5)] for a, b in zip(speeds, speeds[1:])]
+        return stream, rows, speeds, accs
+
+
+@pytest.mark.parametrize("speed,accel", [(8, 25), (24, 75), (50, 500)])
+@pytest.mark.parametrize("error", [0.0015, 0.01, 0.019])
+def test_a_zero_range_joint_off_centre_is_slewed_within_the_pinned_limits(
+        tmp_path, monkeypatch, speed, accel, error):
+    stream, rows, speeds, accs = drive_to_centre(tmp_path, monkeypatch, speed, accel, error)
+    pan = ARM_JOINTS.index("shoulder_pan")
+    assert stream._speed <= math.radians(speed) * 1.0001
+    assert stream._acceleration <= math.radians(accel) * 1.0001
+    assert max(abs(v[i]) for v in speeds for i in range(5)) <= stream._speed * 1.001
+    assert max(abs(a[i]) for a in accs for i in range(5)) <= stream._acceleration * 1.001
+    pans = [r["shoulder_pan"] for r in rows]
+    centre = stream.envelope.center_rad[pan]
+    # Never farther from the centre than the start, and never across to the other side.
+    sign = math.copysign(1.0, pans[0] - centre)
+    assert all(math.copysign(1.0, p - centre) == sign or abs(p - centre) < 1e-12 for p in pans)
+    assert all(abs(b - centre) <= abs(a - centre) + 1e-12 for a, b in zip(pans, pans[1:]))
+    assert abs(pans[-1] - centre) < 1e-3
+
+
+@pytest.mark.parametrize("speed,accel", [(8, 25), (50, 500)])
+def test_a_joint_outside_a_small_range_is_slewed_back_inside_it(tmp_path, monkeypatch, speed, accel):
+    stream, rows, speeds, accs = drive_to_centre(
+        tmp_path, monkeypatch, speed, accel, 0.019, range_rad=0.005)
+    pan = ARM_JOINTS.index("shoulder_pan")
+    centre = stream.envelope.center_rad[pan]
+    assert max(abs(a[pan]) for a in accs) <= stream._acceleration * 1.001
+    assert max(abs(v[pan]) for v in speeds) <= stream._speed * 1.001
+    pans = [r["shoulder_pan"] for r in rows]
+    assert all(abs(b - centre) <= abs(a - centre) + 1e-12 for a, b in zip(pans, pans[1:]))
+    # The hard bounds have tightened to the envelope itself.
+    assert stream._hi[pan] == pytest.approx(centre + 0.005)
+    assert stream._lo[pan] == pytest.approx(centre - 0.005)
+
+
+def test_the_open_workspace_check_includes_the_path_from_the_measured_start(tmp_path, monkeypatch):
+    seen = []
+    monkeypatch.setattr(live_stream, "validate_workspace_path_from_measured_start",
+                        lambda model, samples, **k: seen.append(list(samples)))
+    shift = [0.019, 0.0, 0.0, 0.0, 0.0]
+    with build_host(tmp_path, shift=shift) as (service, _executor, envelope, _p, origin):
+        assert open_stream(service, envelope).status == 200
+    samples = [[s[n] for n in ARM_JOINTS] for s in seen[0]]
+    assert samples[0] == pytest.approx(list(origin))
+    assert samples[-1] != pytest.approx(list(origin))
+    assert list(envelope.center_rad) in [pytest.approx(s) for s in samples] or any(
+        s == pytest.approx(list(envelope.center_rad)) for s in samples)
+
+
+# -- close timeout ---------------------------------------------------------------------
+def test_the_close_timeout_follows_the_pinned_rates_and_stays_finite():
+    slow = close_timeout_s(math.radians(15), 0.0, math.radians(2), math.radians(25))
+    assert 15 / 2 < slow < 120  # more than the bare travel time at 2 deg/s, but finite
+    fast = close_timeout_s(math.radians(1), 0.0, math.radians(50), math.radians(500))
+    assert fast == live_stream.CLOSE_TIMEOUT_S  # never below the old minimum
+    assert close_timeout_s(math.radians(15), math.radians(50), 1e-3, 1e-3) < float("inf")
+
+
+def test_closing_from_the_edge_at_a_slow_rate_does_not_time_out(tmp_path, monkeypatch):
+    # Shrink the minimum so only the rate-derived timeout can let this close succeed.
+    monkeypatch.setattr(live_stream, "CLOSE_TIMEOUT_S", 0.5)
+    flex = ARM_JOINTS.index("wrist_flex")
+    offsets = [0.0, 0.0, 0.0, 15 * DEG, 0.0]
+    with build_host(tmp_path, speed=8, accel=25, offsets=offsets) as (service, executor, envelope, _p, origin):
+        assert open_stream(service, envelope).status == 200
+        service._live_stream.setpoint_timeout_s = 60.0  # hold the setpoint at the edge
+        post(service, "offsets", offsets_rad=[0.0, 0.0, 0.0, 15 * DEG, 0.0])
+        assert wait_for(lambda: positions(executor)[flex] - origin[flex] > 14 * DEG, timeout=12)
+        closed = post(service, "close", request_id="slow-close")
+        assert closed.status == 200, closed.body
+        assert closed.body["result"]["ended_reason"] == "closed"
+        assert closed.body["result"]["error"] is None
+        assert max(abs(a - b) for a, b in zip(positions(executor), origin)) < 0.2 * DEG
+
+
+# -- session expiry ----------------------------------------------------------------------
+def test_an_expired_session_recentres_ends_with_hold_and_refuses_offsets(host):
+    service, executor, envelope, _program, origin = host
+    assert open_stream(service, envelope).status == 200
+    stream = service._live_stream
+    flex = ARM_JOINTS.index("wrist_flex")
+    post(service, "offsets", offsets_rad=[0.0, 0.0, 0.0, 5 * DEG, 0.0])
+    assert wait_for(lambda: positions(executor)[flex] - origin[flex] > 4 * DEG)
+    stops = executor._session.backend.stop_count
+    stream.max_session_s = 0.0  # expire now
+    assert wait_for(lambda: not stream.active, timeout=2)
+    assert post(service, "offsets", offsets_rad=[0.0, 0.0, 0.0, 1 * DEG, 0.0]).status == 409
+    assert wait_for(lambda: not stream.running, timeout=6)
+    status = service.dispatch_trusted_host("GET", "/v1/trusted/stream", {}).body["result"]
+    assert status["active"] is False and status["ended_reason"] == "session_expired"
+    assert status["error"] is None and status["stop"] is None
+    assert not executor._session.motion.is_streaming
+    assert max(abs(a - b) for a, b in zip(positions(executor), origin)) < 0.2 * DEG
+    assert executor._session.backend.stop_count == stops + 1  # the normal HOLD, not a STOP
+    assert service.watchdog.status["state"] != "stopped"
+    assert post(service, "offsets", offsets_rad=[0.0] * 5).status == 409
+    closed = post(service, "close", request_id="late-close")
+    assert closed.status == 200 and closed.body["result"]["ended_reason"] == "session_expired"
+    assert post(service, "close", request_id="late-close-2").status == 200
+    assert open_stream(service, envelope, "reopen").status == 200
+    assert post(service, "offsets", offsets_rad=[0.0] * 5).status == 200
+    assert post(service, "close", request_id="end").body["result"]["ended_reason"] == "closed"
+
+
+def test_ended_reason_distinguishes_open_closed_and_failed(host):
+    service, _executor, envelope, _program, _origin = host
+    assert open_stream(service, envelope).status == 200
+    assert service.dispatch_trusted_host("GET", "/v1/trusted/stream", {}).body["result"]["ended_reason"] is None
+    assert post(service, "close", request_id="c").body["result"]["ended_reason"] == "closed"
+    assert open_stream(service, envelope, "o2").status == 200
+    stream = service._live_stream
+    service.dispatch_trusted_host("POST", "/v1/trusted/stop", {"request_id": "s"})
+    assert wait_for(lambda: stream.error is not None)
+    assert stream.status()["ended_reason"] == "failed"
