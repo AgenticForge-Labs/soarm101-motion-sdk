@@ -6,6 +6,9 @@ cd "$(dirname "$0")/.."
 P=src/soarm101_motion
 exec uv run mypy --follow-imports=silent \
   $P/broker.py \
+  $P/broker_response.py \
+  $P/broker_trusted.py \
+  $P/broker_http.py \
   $P/broker_sdk.py \
   $P/broker_watchdog.py \
   $P/live_stream.py \
