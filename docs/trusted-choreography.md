@@ -80,6 +80,45 @@ The existing broker watchdog runs independently of ordinary motion dispatch. Dur
 
 The returned success message is intentionally limited to `sdk_execution_completed_physical_settling_not_certified`. Follow-up robot telemetry and independently measured hardware positions remain a separate local qualification.
 
+## Soft cancel
+
+When a pinned choreography or joint target is in flight, the trusted host can ask
+it to slow to a hold instead of sending STOP, so a person can talk over the robot
+without ending the SDK session. `POST /v1/trusted/cancel` with exactly
+`{"request_id"}` (host token only; it is not an agent, relay, `robotctl`, MCP or
+profile route). It does not take the operation or dispatch lock, does not use the
+motion request-ID table, and is audited as `trusted_cancel`. It replies 200 with
+`{"accepted": bool, "detail": str}`; `accepted: false` means no pinned program is
+in flight (including while one is still in preflight, or when only a live stream
+is open: end that with `stream/close`). After a STOP or a tripped watchdog it is
+refused with 409.
+
+**This is not a STOP and not a safety-rated stop.** It is a convenience:
+
+- `accepted: true` only means the request was recorded. The program may still
+  finish normally (too little path left, or no deceleration within the pinned
+  speed and acceleration fits); the program's own reply says which happened:
+  `status: "cancelled_holding_on_path"` with `cancelled: true`, or the usual
+  status with `cancelled: false`. A cancelled reply is a success, includes
+  `final_joint_positions_rad` and `settled`, and a joint target skips its endpoint
+  tolerance check only in that case.
+- STOP always wins. A STOP during the ramp ends the program with the usual STOP
+  semantics (terminal session, one latch); a soft cancel never delays or replaces it.
+- The ramp walks the already-validated resampled samples with a path parameter whose
+  rate falls from one sample per tick to zero (half-cosine, never increasing, never
+  reversing, never past the last sample), so every command lies on the validated path
+  and the original clock and one command per tick are kept. The first of several
+  short ramp lengths whose full commanded sequence passes the controller's own speed,
+  acceleration and command-step validators at the lower of the pinned and configured
+  limits is used; otherwise the program is untouched. The gripper is never written.
+- The arm is left partway along the path, holding. The next program's start check
+  will refuse (a start outside the entry tolerance is refused, and one only just
+  inside the preflight tolerance but outside the controller's own is refused by the
+  SDK as a failed attempt with the usual STOP), so bring the arm back with a pinned
+  joint target first: it plans from the measured pose.
+- Evidence is simulation only. Whether a physical arm decelerates as commanded,
+  and how far it coasts, has not been measured.
+
 ## Usage by a trusted host (simulation only)
 
 ```python
@@ -130,8 +169,9 @@ catalog with `allow_physical_trial: true`. Set the environment variable named
 by `--trusted-host-token-env` to a token distinct from the regular broker
 token. The broker validates and pins the catalog and policy at startup. Its
 loopback `/v1/trusted/choreography` route accepts only `request_id`, exact
-`name`, and exact `revision`; `/v1/trusted/stop` accepts only `request_id`.
-Both routes require the separate host token and stay out of the general
+`name`, and exact `revision`; `/v1/trusted/stop` and `/v1/trusted/cancel` (see
+"Soft cancel") accept only `request_id`.
+All these routes require the separate host token and stay out of the general
 capability registry and agent relay. STOP ends the broker session's motion
 authority and requires operator reconciliation through a fresh session.
 

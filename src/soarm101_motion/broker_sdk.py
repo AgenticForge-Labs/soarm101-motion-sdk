@@ -11,7 +11,6 @@ import math
 import threading
 import time
 import uuid
-from dataclasses import asdict
 from pathlib import Path
 from math import pi
 from typing import TYPE_CHECKING, Callable, Mapping
@@ -762,8 +761,8 @@ class SDKAgentExecutor:
             return {
                 "accepted": True, "completed": True, "action": "go_pose",
                 "pose": name, "holding": True, "authority": authority,
-                "arm": asdict(moved),
-                "gripper": asdict(gripper) if gripper is not None else None,
+                "arm": moved.as_payload(),
+                "gripper": gripper.as_payload() if gripper is not None else None,
                 "joint_only": joint_only,
             }
         if action == "joint":
@@ -900,6 +899,6 @@ class SDKAgentExecutor:
             arm.hold()
             if not result.accepted or not result.completed:
                 raise RuntimeError("Sleep operation did not complete successfully")
-            return {**asdict(result), "action": action, "holding": True,
+            return {**result.as_payload(), "action": action, "holding": True,
                     "authority": authority}
         raise AssertionError(f"missing SDK broker action handler for {action}")

@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- Add a trusted-host soft cancel (`POST /v1/trusted/cancel`, issue #112): an
+  in-flight pinned choreography or joint target decelerates to a hold along its
+  already-validated path and the SDK session stays usable. Replies report
+  `status: "cancelled_holding_on_path"` and `cancelled`; `MotionResult` gains
+  `cancelled` (omitted from payloads unless true). Not a STOP and not
+  safety-rated; STOP is unchanged and always wins; no agent route. Simulation
+  evidence only.
 - Fix three live joint stream lifecycle bugs. A joint whose measured start is
   off the envelope centre (for example a zero-range joint, up to the policy
   start tolerance) is now slewed under the pinned speed and acceleration instead

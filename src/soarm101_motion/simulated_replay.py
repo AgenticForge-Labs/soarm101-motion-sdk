@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import math
 import threading
-from dataclasses import asdict
 
 from soarm101_motion.broker_sdk import SDKAgentExecutor
 from soarm101_motion.broker_watchdog import BrokerWatchdog
@@ -167,7 +166,7 @@ def _execute_enabled(executor, watchdog, policy, snapshot, trajectory, arm, spee
                 raise RuntimeError("recorded replay did not complete")
             finalized = True
             return {"asset_id": snapshot.asset_id, "revision": snapshot.revision,
-                    "mode": "simulation", "completion": asdict(result)}
+                    "mode": "simulation", "completion": result.as_payload()}
     finally:
         with final_lock:
             finalized = True

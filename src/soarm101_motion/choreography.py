@@ -537,8 +537,10 @@ def execute_trusted_joint_target(
                 final = result.final_positions
                 if (not set(ARM_JOINTS) <= set(final)
                         or any(not math.isfinite(final[joint]) for joint in ARM_JOINTS)
-                        or max(abs(final[joint] - target.joints_rad[index])
-                               for index, joint in enumerate(ARM_JOINTS)) > policy.max_start_error_rad):
+                        # A soft-cancelled target deliberately stops short of its
+                        # endpoint; every other result must still arrive.
+                        or (not result.cancelled and max(abs(final[joint] - target.joints_rad[index])
+                               for index, joint in enumerate(ARM_JOINTS)) > policy.max_start_error_rad)):
                     raise RuntimeError("SDK target completion is outside the reviewed choreography entry tolerance")
                 finished = True
             settled = wait_until_settled(executor, watchdog, arm)
@@ -547,7 +549,9 @@ def execute_trusted_joint_target(
                 "revision": start.revision, "name": start.name,
                 "robot_id": start.robot_id, "calibration_id": start.calibration_id,
                 "session_id": executor.session_id,
-                "status": "sdk_execution_completed_physical_settling_not_certified",
+                "status": ("cancelled_holding_on_path" if result.cancelled
+                           else "sdk_execution_completed_physical_settling_not_certified"),
+                "cancelled": result.cancelled,
                 "settled": settled,
                 "preflight": start.report(),
                 "final_joint_positions_rad": dict(result.final_positions),
@@ -651,7 +655,9 @@ def execute_trusted_choreography(
                 "revision": start.revision, "name": start.name,
                 "robot_id": start.robot_id, "calibration_id": start.calibration_id,
                 "session_id": executor.session_id,
-                "status": "sdk_execution_completed_physical_settling_not_certified",
+                "status": ("cancelled_holding_on_path" if result.cancelled
+                           else "sdk_execution_completed_physical_settling_not_certified"),
+                "cancelled": result.cancelled,
                 "settled": settled,
                 "preflight": start.report(),
                 "final_joint_positions_rad": dict(result.final_positions),
