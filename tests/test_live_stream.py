@@ -243,3 +243,46 @@ def test_the_catalog_advertises_envelopes_but_not_as_targets(host):
     listed = service.dispatch_trusted_host("GET", "/v1/trusted/catalog", {}).body["result"]
     assert [e["name"] for e in listed["envelopes"]] == ["presence"]
     assert all(t["name"] != "presence" for t in listed["targets"])
+
+
+def trusted(service, route, **payload):
+    return service.dispatch_trusted_host("POST", f"/v1/trusted/{route}", payload)
+
+
+def assert_stopped(service, response):
+    assert response.status == 200, response.body
+    assert response.body["result"]["holding"] is True
+    assert service.watchdog.status["state"] == "stopped"
+
+
+def test_stop_is_admitted_when_the_motion_request_table_is_full(host):
+    service, _executor, envelope, _program, _origin = host
+    assert open_stream(service, envelope).status == 200
+    for index in range(1000):
+        service._replay_requests[f"used-{index}"] = ({}, None)
+    refused = trusted(service, "choreography", request_id="more", name="nod", revision="x")
+    assert refused.status == 409 and "capacity" in refused.body["error"]
+    assert_stopped(service, trusted(service, "stop", request_id="stop-now"))
+
+
+def test_stop_is_admitted_with_an_id_a_motion_request_already_used(host):
+    service, executor, *_ = host
+    executor._session.enable()
+    assert trusted(service, "choreography", request_id="same", name="nod", revision="x").status == 409
+    recorded = service._replay_requests["same"]
+    assert_stopped(service, trusted(service, "stop", request_id="same"))
+    assert service._replay_requests["same"] is recorded
+
+
+def test_repeating_a_finished_stop_returns_its_outcome_without_a_second_latch(host, monkeypatch):
+    service, executor, *_ = host
+    executor._session.enable()
+    calls = []
+    original = executor.execute
+    monkeypatch.setattr(executor, "execute", lambda action, request: (
+        calls.append(action), original(action, request))[1])
+    first = trusted(service, "stop", request_id="once")
+    assert_stopped(service, first)
+    assert trusted(service, "stop", request_id="once") == first
+    assert calls == ["stop"]
+    assert trusted(service, "stop", request_id="another").status == 409

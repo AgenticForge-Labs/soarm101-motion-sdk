@@ -500,6 +500,7 @@ class RobotBrokerService:
         # identities at capacity; a new SDK session rejects old session IDs.
         self._replay_requests: dict[str, tuple[dict[str, object], BrokerResponse | None]] = {}
         self._replay_lock = threading.Lock()
+        self._trusted_stop_responses: dict[str, BrokerResponse] = {}
         self._profile_provenance = self.profile.public()
         self._operation_lock = threading.Lock()
         self._live_stream = None
@@ -640,6 +641,8 @@ class RobotBrokerService:
         request_id = payload.get("request_id")
         if not isinstance(request_id, str) or not re.fullmatch(r"[A-Za-z0-9._-]{1,80}", request_id):
             return BrokerResponse(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "bounded request_id required"})
+        if path.endswith("stop"):
+            return self._dispatch_trusted_stop(request_id)
         identity = dict(payload)
         # Share the existing bounded per-session idempotency table used by
         # trusted replay requests, including cross-operation ID collision fencing.
@@ -654,44 +657,60 @@ class RobotBrokerService:
             self._replay_requests[request_id] = (identity, None)
         started = time.monotonic()
         try:
-            if path.endswith("stop"):
-                response = self._execute(request_id=request_id, action="stop", request={}, arguments=[])
-            else:
-                name, revision = payload.get("name"), payload.get("revision")
-                if not isinstance(name, str) or not isinstance(revision, str):
-                    raise ValueError("exact choreography name and revision required")
-                program = self._choreography_catalog.get(name)
-                from soarm101_motion.choreography import JointChoreography, JointTarget
-                expected_type = JointTarget if path.endswith("target") else JointChoreography
-                if not isinstance(program, expected_type) or program.revision != revision:
-                    raise PermissionError("unknown or stale operator-pinned choreography")
-                if not isinstance(self.executor, SDKAgentExecutor) or self.watchdog is None:
-                    raise PermissionError("persistent SDK executor/watchdog unavailable")
+            name, revision = payload.get("name"), payload.get("revision")
+            if not isinstance(name, str) or not isinstance(revision, str):
+                raise ValueError("exact choreography name and revision required")
+            program = self._choreography_catalog.get(name)
+            from soarm101_motion.choreography import JointChoreography, JointTarget
+            expected_type = JointTarget if path.endswith("target") else JointChoreography
+            if not isinstance(program, expected_type) or program.revision != revision:
+                raise PermissionError("unknown or stale operator-pinned choreography")
+            if not isinstance(self.executor, SDKAgentExecutor) or self.watchdog is None:
+                raise PermissionError("persistent SDK executor/watchdog unavailable")
+            with self._sdk_epoch_lock:
+                epoch = self._sdk_stop_epoch
+            with self._operation_lock:
                 with self._sdk_epoch_lock:
-                    epoch = self._sdk_stop_epoch
-                with self._operation_lock:
-                    with self._sdk_epoch_lock:
-                        if epoch != self._sdk_stop_epoch:
-                            raise PermissionError("request cancelled by a newer STOP")
-                    from soarm101_motion.choreography import execute_trusted_choreography, execute_trusted_joint_target
-                    execute = execute_trusted_joint_target if path.endswith("target") else execute_trusted_choreography
-                    result = execute(
-                        self.executor, self.watchdog, self._choreography_policy, program,
-                    )
-                    with self._sdk_epoch_lock:
-                        if epoch != self._sdk_stop_epoch:
-                            raise PermissionError("completion superseded by STOP; outcome unknown")
-                response = BrokerResponse(HTTPStatus.OK, {"ok": True, "request_id": request_id, "result": result})
+                    if epoch != self._sdk_stop_epoch:
+                        raise PermissionError("request cancelled by a newer STOP")
+                from soarm101_motion.choreography import execute_trusted_choreography, execute_trusted_joint_target
+                execute = execute_trusted_joint_target if path.endswith("target") else execute_trusted_choreography
+                result = execute(
+                    self.executor, self.watchdog, self._choreography_policy, program,
+                )
+                with self._sdk_epoch_lock:
+                    if epoch != self._sdk_stop_epoch:
+                        raise PermissionError("completion superseded by STOP; outcome unknown")
+            response = BrokerResponse(HTTPStatus.OK, {"ok": True, "request_id": request_id, "result": result})
         except (PermissionError, RuntimeError, ValueError, OSError, SOARM101Error) as exc:
             response = BrokerResponse(HTTPStatus.CONFLICT, {"ok": False, "request_id": request_id, "error": str(exc)})
-        if not path.endswith("stop"):
-            self._record(request_id=request_id,
-                action="trusted_target" if path.endswith("target") else "trusted_choreography",
-                request=identity, ok=response.body.get("ok") is True,
-                duration_s=time.monotonic() - started,
-                result=response.body.get("result"), error=response.body.get("error"))
+        self._record(request_id=request_id,
+            action="trusted_target" if path.endswith("target") else "trusted_choreography",
+            request=identity, ok=response.body.get("ok") is True,
+            duration_s=time.monotonic() - started,
+            result=response.body.get("result"), error=response.body.get("error"))
         with self._replay_lock:
             self._replay_requests[request_id] = (identity, response)
+        return response
+
+    def _dispatch_trusted_stop(self, request_id: str) -> BrokerResponse:
+        """STOP admission never depends on the motion request-ID table.
+
+        A full table, or an ID already used by a motion request, must not keep
+        STOP from the arm. Only a repeat of a finished STOP is answered from
+        memory; the watchdog still allows one STOP latch per session.
+        """
+        prior = self._trusted_stop_responses.get(request_id)
+        if prior is not None:
+            return prior
+        response = self._execute(request_id=request_id, action="stop", request={}, arguments=[])
+        # A concurrent duplicate is refused by the one-shot latch; its refusal
+        # must not replace the outcome of the STOP that ran.
+        with self._replay_lock:
+            if response.status == HTTPStatus.OK or (
+                    request_id not in self._trusted_stop_responses
+                    and len(self._trusted_stop_responses) < 1000):
+                self._trusted_stop_responses[request_id] = response
         return response
 
     def _dispatch_live_stream(self, method: str, path: str,
