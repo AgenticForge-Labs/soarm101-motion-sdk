@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Fix trusted-host STOP being refused when the per-session request-ID table was
+  full (1000 requests) or when its ID had already been used by a motion request.
+  STOP admission no longer consults that table; repeating a finished STOP still
+  returns its recorded outcome without a second latch.
 - Add a trusted-host bounded live joint stream (`/v1/trusted/stream/open`,
   `offsets`, `close`, `GET /v1/trusted/stream`). The operator pins a
   `JointEnvelope` (centre pose plus at most 15 degrees per joint, listed under
