@@ -1679,7 +1679,10 @@ def _cmd_agent_gripper(args: argparse.Namespace) -> int:
     with _arm_from_args(args, disable_torque_on_disconnect=False) as arm:
         authority = _agent_require_authority(args, arm)
         arm.enable()
-        closed = float(arm.get_sleep_gripper_position())
+        calibrated_closed = arm.get_sleep_gripper_position()
+        if calibrated_closed is None:
+            raise ValueError("gripper action requires the stock gripper")
+        closed = float(calibrated_closed)
         target = closed if args.target == "close" else 1.0 - closed
         result = arm.tool.move(
             target, speed_raw=gripper_speed, acceleration_raw=gripper_accel,

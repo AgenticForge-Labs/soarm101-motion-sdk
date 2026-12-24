@@ -38,7 +38,6 @@ from soarm101_motion.safety import validate_workspace_path_from_measured_start
 
 if TYPE_CHECKING:
     from soarm101_motion.arm import SOARM101
-    from soarm101_motion.tools import SO101Gripper
     from soarm101_motion.broker_sdk import SDKAgentExecutor
     from soarm101_motion.broker_watchdog import BrokerWatchdog
     from soarm101_motion.choreography import ChoreographyPolicy
@@ -220,7 +219,7 @@ class LiveJointStream:
                 raise PermissionError("healthy, connected and stationary SDK state required")
             if not simulation and not state.torque_enabled:
                 raise PermissionError("operator must already enable physical torque HOLD")
-            if cast("SO101Gripper", arm.tool).is_moving:
+            if getattr(arm.tool, "is_moving", False):
                 raise PermissionError("tool is already moving; live stream never commands the gripper")
             actual = arm.get_joint_positions().positions
             start = [float(actual[name]) for name in ARM_JOINTS]
