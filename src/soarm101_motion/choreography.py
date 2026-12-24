@@ -389,7 +389,7 @@ def preflight_joint_target(
         if duration + arm.config.motion_completion_timeout_s > policy.max_duration_s:
             raise PermissionError("native target plan and completion margin exceed reviewed deadline")
         trajectory = Trajectory(
-            timestamps_s=np.linspace(0., duration, len(plan.command_samples)),
+            timestamps_s=np.linspace(0., duration, len(plan.command_samples), dtype=np.float64),
             joints_rad=np.array([[row[n] for n in ARM_JOINTS] for row in plan.command_samples]),
             gripper=np.full(len(plan.command_samples), checked.gripper_position),
             metadata={"source_robot_id": fresh.robot_id, "source_calibration_id": fresh.calibration_id,
