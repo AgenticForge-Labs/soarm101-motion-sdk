@@ -6,7 +6,7 @@ Current priorities include attended qualification of STOP/HOLD and watchdog beha
 
 ## Current priorities
 
-1. Attended, locally observed qualification of servo STOP/HOLD and the broker-owned watchdog before any production physical cutover (see the 2026-10-21 status below).
+1. Attended, locally observed qualification of servo STOP/HOLD and the broker-owned watchdog before any production physical cutover (see the 2026-10-21 status below). Use the [attended run sheet](docs/attended-qualification.md).
 2. Installed-wheel, simulated-broker and OpenShell/Hermes/Codex validation of the Puppeteer MCP transition. No acceptance is claimed yet.
 3. Trusted deterministic choreography (PR 3 of 5 in the Puppeteer three-robot program): software validation only until the five software PRs and attended hardware qualification are complete.
 4. Experimental motion profiles (S-curve and joint profile modes) and motion-quality diagnosis. These need attended physical comparison before any default change.
@@ -15,7 +15,7 @@ Current priorities include attended qualification of STOP/HOLD and watchdog beha
 ## Safety caveats
 
 - Servo STOP/HOLD is **not a safety-rated emergency stop**. On 2026-10-11 an acknowledged software STOP was followed by about 18.4° of further elbow motion, and that trial's reported pass was revoked. Records: [docs/plan-history.md](docs/plan-history.md) and [docs/feetech-stop-protocol-investigation.md](docs/feetech-stop-protocol-investigation.md).
-- After the STOP correction, attended single trials passed on 2026-10-12: a [slow pan](docs/physical-stop-short-trial-20261012.md) and a [6°/s, 30°/s² multi-joint Overhead interruption](docs/physical-stop-overhead-20261012.md). They do not cover other speeds, directions, loads or fault conditions, and are not a universal braking guarantee.
+- After the STOP correction, two attended trials on 2026-10-12 held position: a [2°/s pan](docs/physical-stop-short-trial-20261012.md) (its script still reported `passed=false`, traced to the evidence evaluator) and a [6°/s, 30°/s² multi-joint Overhead interruption](docs/physical-stop-overhead-20261012.md), which passed. They do not cover other speeds, directions, loads or fault conditions, and are not a universal braking guarantee.
 - Fail closed on incomplete or unverified HOLD, never auto-resume or auto-rearm, and keep a physical power cutoff reachable.
 - The configured 100/1000 host envelope is a characterization ceiling, not a recommended physical speed.
 - Model Z=0 is not a measured table. Physical +Z and table height must come from calibration and measurement, not from model FK.
