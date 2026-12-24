@@ -2,6 +2,28 @@
 
 ## Unreleased
 
+- Fix three live joint stream lifecycle bugs. A joint whose measured start is
+  off the envelope centre (for example a zero-range joint, up to the policy
+  start tolerance) is now slewed under the pinned speed and acceleration instead
+  of being clamped to the envelope in one tick, which the controller rejected
+  and answered with a terminal STOP; the hard bounds are widened just enough to
+  contain the measured start and tighten as the joint moves inward, and the
+  open-time workspace check covers the path from the measured start to the
+  centre. The close timeout now follows the pinned rates and remaining distance
+  (6 s minimum, finite) instead of a fixed 6 s. At `max_session_s` the stream
+  recentres, ends with the normal HOLD (not a STOP), reports `active: false` and
+  `ended_reason: "session_expired"`, and refuses offsets with 409; status also
+  reports `ended_reason` `closed`, `failed` or null, and a new `open` works.
+- Report `settled` in trusted choreography, target and live-stream-close replies.
+  A shared helper polls the arm state until two consecutive reads are not
+  moving (about 1.5 s, watchdog checked each poll), so a program submitted just
+  after a stream close or another program is no longer refused as moving. Not
+  settling is `settled: false`, not an error or STOP; a fault or disconnect
+  while polling goes through the existing STOP path. No delay in simulation.
+- Add `slew_limited` and `tracking_error_rad` (from the measured positions the
+  guarded stream already returns, no extra bus read) to live stream status and
+  the offsets reply, and document the live joint stream in
+  `docs/trusted-choreography.md`.
 - Fix trusted-host STOP being refused when the per-session request-ID table was
   full (1000 requests) or when its ID had already been used by a motion request.
   STOP admission no longer consults that table; repeating a finished STOP still

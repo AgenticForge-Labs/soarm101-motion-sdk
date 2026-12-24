@@ -134,3 +134,82 @@ loopback `/v1/trusted/choreography` route accepts only `request_id`, exact
 Both routes require the separate host token and stay out of the general
 capability registry and agent relay. STOP ends the broker session's motion
 authority and requires operator reconciliation through a fresh session.
+
+## Live joint stream
+
+A pinned choreography is a finished trajectory that starts and ends at rest. For
+presence motion that follows live input (breathing, listening, talking), the
+trusted host can instead hold a **live joint stream** open and send setpoints.
+It is a trusted-host capability only: there is no agent, MCP or `robotctl`
+route, no gripper motion and no raw servo access. Evidence is software and
+**simulation only**; physical STOP/HOLD and watchdog qualification is not
+implied.
+
+**Envelope.** The operator pins a `JointEnvelope` in the catalog `envelopes`
+list: `name`, `robot_id`, `calibration_id`, `revision` (SHA-256), `center_rad`
+(five joints) and `max_offset_rad` (five values, each 0 to 15 degrees, at least
+one nonzero). The envelope revision must be in the policy `allowed_revisions`.
+`GET /v1/trusted/catalog` lists envelopes as `{name, revision, max_offset_rad}`;
+they are never listed as targets. The stream uses the policy speed and
+acceleration ceilings and cannot widen the host's motion rates.
+
+**Routes** (host token, `/v1/trusted/stream...`):
+
+| Route | Payload | Reply |
+| --- | --- | --- |
+| `POST .../open` | `request_id`, `name`, `revision` | stream status |
+| `POST .../offsets` | `offsets_rad`: five finite numbers in joint order | `active`, `clamped`, `slew_limited`, `tracking_error_rad` |
+| `POST .../close` | `request_id` | final status (`settled`, `ended_reason`) |
+| `GET /v1/trusted/stream` | none | status |
+
+`open` and `close` are audited and serialised with pinned programs; a program
+or a second stream is refused (409, not a STOP) while one is open. `open`
+requires the measured start within `max_start_error_rad` of the centre, a
+healthy stationary SDK state and the usual human lease and torque HOLD for a
+physical trial. Offsets for a stream that is not active, including one that is
+closing or expired, are refused with 409.
+
+**Clamping and slewing.** Offsets are clamped to the envelope. The SDK slews its
+own command toward them under the pinned speed and acceleration with a braking
+margin, then writes each 20 Hz sample through the guarded joint stream (joint
+limits, step, speed and acceleration checks, feedback monitoring, watchdog
+checked every tick). Workspace is validated for the envelope at open; per-tick
+workspace checks run only if `teleop_workspace_checks` is enabled (off by
+default). A joint whose measured start is off
+the centre, for example a zero-range joint a fraction of a degree away, is
+slewed back under the same limits instead of being snapped to the envelope: the
+hard bounds are widened just enough to contain the measured start and tighten
+monotonically as the joint moves inward, never permitting motion farther out
+than the current position. The open-time workspace check covers the path from
+the measured start to the centre as well as the envelope corners.
+
+**Timeouts, close and expiry.** If no setpoint arrives for 0.6 s the stream
+recentres by itself but stays open. `close` returns to the centre, ends the SDK
+stream with the normal HOLD, and polls until the servos report stationary. Its
+timeout is derived from the remaining distance, the pinned rates and the
+exponential approach tail (plus the settle time and a margin), never below 6 s
+and always finite. At `max_session_s` (one hour) the stream returns to the
+centre, ends with the same HOLD (not a STOP), reports `active: false` and
+`ended_reason: "session_expired"`, and refuses offsets with 409 from the moment
+of expiry; a later `close` succeeds harmlessly and a new `open` works.
+
+**Settled replies.** After a program, a target or the end of a stream, the SDK
+polls the arm state until two consecutive reads report not moving (about 1.5 s
+at most, checking the watchdog on each poll) and reports `settled` (boolean) in
+the reply. Not settling in time is `settled: false`, not an error and not a
+STOP. A faulted or disconnected state during polling raises and goes through
+the existing failure path (STOP). A simulated backend adds no delay.
+
+**Status fields.** `active`, `name`, `revision`, `samples`, `clamped_setpoints`,
+`error`, `stop`, `position_rad`, plus `ended_reason` (`closed`, `failed`,
+`session_expired` or null), `settled` (null until the stream ends),
+`slew_limited` (the latest tick limited at least one joint by more than
+0.001 rad from the requested target) and `tracking_error_rad` (maximum absolute
+commanded minus measured arm joint of the latest tick, from the measured
+positions the guarded stream already returns, no extra bus read; null before
+the first tick).
+
+**STOP.** `POST /v1/trusted/stop` does not take the dispatch lock or depend on
+the stream. A STOP, tripped watchdog, fault, failed tick or close timeout ends
+the stream with `ended_reason: "failed"`, the usual STOP outcome and no
+automatic restart. Servo STOP/HOLD is not a safety-rated emergency stop.

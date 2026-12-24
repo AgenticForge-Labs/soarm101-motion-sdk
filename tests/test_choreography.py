@@ -395,3 +395,120 @@ def test_a_target_beyond_the_limit_is_still_refused(supervised):
     cfg = replace(target_and_policy(arm)[1], allowed_revisions=(target.revision,))
     with pytest.raises((SafetyViolationError, PermissionError)):
         preflight_joint_target(arm, target, cfg)
+
+
+# -- settled replies ---------------------------------------------------------------------
+class _Backend:
+    def __init__(self, realtime=True):
+        self.realtime = realtime
+
+
+class _StateArm:
+    """Scripted ``get_state`` results; only what ``wait_until_settled`` touches."""
+
+    def __init__(self, script, *, realtime=True, on_read=None):
+        self.backend, self.script, self.reads, self.on_read = _Backend(realtime), list(script), 0, on_read
+
+    def get_state(self):
+        from soarm101_motion.types import HardwareState
+        self.reads += 1
+        if self.on_read:
+            self.on_read(self.reads)
+        moving, faulted, connected = self.script.pop(0) if len(self.script) > 1 else self.script[0]
+        return HardwareState(connected, True, moving, faulted, "boom" if faulted else None)
+
+
+def test_settled_needs_two_consecutive_stationary_reads(supervised):
+    from soarm101_motion.choreography import wait_until_settled
+    executor, watchdog = supervised
+    arm = _StateArm([(True, False, True), (False, False, True), (True, False, True),
+                     (False, False, True), (False, False, True)])
+    assert wait_until_settled(executor, watchdog, arm, interval_s=0.001) is True
+    assert arm.reads == 5
+
+
+def test_not_settling_in_time_is_false_not_an_error_or_stop(supervised):
+    import time
+    from soarm101_motion.choreography import wait_until_settled
+    executor, watchdog = supervised
+    arm = _StateArm([(True, False, True)])
+    started = time.monotonic()
+    assert wait_until_settled(executor, watchdog, arm, timeout_s=0.2, interval_s=0.02) is False
+    assert 0.15 < time.monotonic() - started < 1.0
+    assert watchdog.status["state"] != "stopped"
+    # A simulated (non-realtime) backend is never slept on.
+    sim = _StateArm([(True, False, True)], realtime=False)
+    started = time.monotonic()
+    assert wait_until_settled(executor, watchdog, sim) is False
+    assert time.monotonic() - started < 0.1
+    assert wait_until_settled(executor, watchdog, _StateArm([(False, False, True)], realtime=False)) is True
+
+
+@pytest.mark.parametrize("state", [(False, True, True), (False, False, False)])
+def test_a_faulted_or_disconnected_state_while_settling_raises(supervised, state):
+    from soarm101_motion.choreography import wait_until_settled
+    executor, watchdog = supervised
+    arm = _StateArm([(True, False, True), state])
+    with pytest.raises(RuntimeError, match="faulted or disconnected"):
+        wait_until_settled(executor, watchdog, arm, interval_s=0.001)
+
+
+def test_settling_aborts_promptly_when_the_session_stops(supervised):
+    import time
+    from soarm101_motion.choreography import wait_until_settled
+    executor, watchdog = supervised
+
+    def stop_on_third_read(count):
+        if count == 3:
+            with watchdog._lock:
+                watchdog._stopped = True
+
+    arm = _StateArm([(True, False, True)], on_read=stop_on_third_read)
+    started = time.monotonic()
+    with pytest.raises(PermissionError):
+        wait_until_settled(executor, watchdog, arm, timeout_s=5.0, interval_s=0.01)
+    assert time.monotonic() - started < 1.0 and arm.reads == 3
+
+
+def test_settled_is_reported_for_choreography_and_target_replies(supervised):
+    executor, watchdog = supervised
+    arm = executor._session
+    segment = author(arm, delta=0.02, duration=1.0)
+    assert execute_trusted_choreography(executor, watchdog, policy(arm, segment), segment)["settled"] is True
+    target, cfg = target_and_policy(arm)
+    assert execute_trusted_joint_target(executor, watchdog, cfg, target)["settled"] is True
+
+
+def test_a_reply_that_never_settles_is_still_a_success_with_settled_false(supervised, monkeypatch):
+    executor, watchdog = supervised
+    arm = executor._session
+    segment = author(arm, delta=0.02, duration=1.0)
+    ran = []
+    original = arm.play_trajectory
+    monkeypatch.setattr(arm, "play_trajectory", lambda *a, **k: (lambda r: (ran.append(1), r)[1])(original(*a, **k)))
+    real_state = arm.backend.get_hardware_state
+    monkeypatch.setattr(arm.backend, "get_hardware_state",
+                        lambda: replace(real_state(), moving=bool(ran)))
+    result = execute_trusted_choreography(executor, watchdog, policy(arm, segment), segment)
+    assert result["settled"] is False and result["status"].startswith("sdk_execution_completed")
+    assert watchdog.status["state"] != "stopped" and arm.backend.stop_count == 0
+
+
+@pytest.mark.parametrize("kind", ["choreography", "target"])
+def test_a_fault_while_settling_goes_through_the_stop_path(supervised, monkeypatch, kind):
+    executor, watchdog = supervised
+    arm = executor._session
+    ran = []
+    original = arm.play_trajectory
+    monkeypatch.setattr(arm, "play_trajectory", lambda *a, **k: (lambda r: (ran.append(1), r)[1])(original(*a, **k)))
+    real_state = arm.backend.get_hardware_state
+    monkeypatch.setattr(arm.backend, "get_hardware_state",
+                        lambda: replace(real_state(), faulted=bool(ran), fault_message="servo fault"))
+    with pytest.raises(ChoreographyExecutionError, match="faulted or disconnected"):
+        if kind == "choreography":
+            segment = author(arm, delta=0.02, duration=1.0)
+            execute_trusted_choreography(executor, watchdog, policy(arm, segment), segment)
+        else:
+            target, cfg = target_and_policy(arm)
+            execute_trusted_joint_target(executor, watchdog, cfg, target)
+    assert arm.backend.stop_count >= 1 and watchdog.status["state"] == "stopped"

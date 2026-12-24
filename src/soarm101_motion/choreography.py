@@ -17,6 +17,7 @@ import json
 import math
 import re
 import threading
+import time
 from dataclasses import dataclass
 from math import radians
 from typing import TYPE_CHECKING
@@ -424,6 +425,45 @@ def preflight_joint_target(
     )
 
 
+SETTLE_TIMEOUT_S = 1.5
+SETTLE_INTERVAL_S = 0.05
+
+
+def wait_until_settled(
+    executor: SDKAgentExecutor, watchdog: BrokerWatchdog, arm: SOARM101,
+    *, timeout_s: float = SETTLE_TIMEOUT_S, interval_s: float = SETTLE_INTERVAL_S,
+) -> bool:
+    """Poll until two consecutive state reads report the servos stationary.
+
+    Returns False (not an error, not a STOP) when they are still moving after
+    ``timeout_s``. A faulted or disconnected state, a tripped/stopped watchdog or
+    a closed session raises, and the caller's existing failure path issues STOP.
+    Callers already hold the dispatch lock; STOP never takes it, so this cannot
+    delay STOP. A non-realtime (simulation) backend is never slept on or re-polled.
+    """
+    realtime = bool(getattr(arm.backend, "realtime", True))
+    end = time.monotonic() + timeout_s
+    stationary = 0
+    while True:
+        executor._require_active()
+        watchdog.check()
+        state = arm.get_state()
+        if not state.connected or state.faulted:
+            raise RuntimeError(
+                "SDK state faulted or disconnected while settling"
+                + (f": {state.fault_message}" if state.fault_message else ""))
+        stationary = 0 if state.moving else stationary + 1
+        if stationary >= 2:
+            return True
+        remaining = end - time.monotonic()
+        if remaining <= 0:
+            return False
+        if realtime:
+            time.sleep(min(interval_s, remaining))
+        elif state.moving:
+            return False  # waiting cannot change a simulated state
+
+
 def execute_trusted_joint_target(
     executor: SDKAgentExecutor, watchdog: BrokerWatchdog,
     policy: ChoreographyPolicy, target: JointTarget,
@@ -501,12 +541,14 @@ def execute_trusted_joint_target(
                                for index, joint in enumerate(ARM_JOINTS)) > policy.max_start_error_rad):
                     raise RuntimeError("SDK target completion is outside the reviewed choreography entry tolerance")
                 finished = True
+            settled = wait_until_settled(executor, watchdog, arm)
             return {
                 "mode": "simulation" if sim else "operator_attended_physical_trial",
                 "revision": start.revision, "name": start.name,
                 "robot_id": start.robot_id, "calibration_id": start.calibration_id,
                 "session_id": executor.session_id,
                 "status": "sdk_execution_completed_physical_settling_not_certified",
+                "settled": settled,
                 "preflight": start.report(),
                 "final_joint_positions_rad": dict(result.final_positions),
             }
@@ -603,12 +645,14 @@ def execute_trusted_choreography(
                 if not result.accepted or not result.completed:
                     raise RuntimeError("SDK choreography execution was not completed")
                 finished = True
+            settled = wait_until_settled(executor, watchdog, arm)
             return {
                 "mode": "simulation" if sim else "operator_attended_physical_trial",
                 "revision": start.revision, "name": start.name,
                 "robot_id": start.robot_id, "calibration_id": start.calibration_id,
                 "session_id": executor.session_id,
                 "status": "sdk_execution_completed_physical_settling_not_certified",
+                "settled": settled,
                 "preflight": start.report(),
                 "final_joint_positions_rad": dict(result.final_positions),
             }
