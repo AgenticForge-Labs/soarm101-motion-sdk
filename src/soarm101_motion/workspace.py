@@ -179,7 +179,9 @@ class WorkspaceCalibration:
         physical = np.asarray([x_m, y_m, z_m], dtype=float)
         return origin + linear @ physical
 
-    def physical_position_from_model(self, model_position_m: Sequence[float]) -> FloatArray:
+    def physical_position_from_model(
+        self, model_position_m: Sequence[float] | FloatArray
+    ) -> FloatArray:
         """Invert the local affine map back into measured physical paper coordinates."""
         calibration = self.validated()
         linear = np.asarray(calibration.physical_to_model_linear, dtype=float)

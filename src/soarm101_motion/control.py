@@ -7,6 +7,7 @@ from math import pi
 from typing import Literal
 
 import numpy as np
+from numpy.typing import NDArray
 from scipy.spatial.transform import Rotation
 
 from soarm101_motion.arm import SOARM101
@@ -21,8 +22,8 @@ ControlFrame = Literal["world", "tool"]
 def relative_target_pose(
     current: Pose,
     *,
-    translation_m: Sequence[float] = (0.0, 0.0, 0.0),
-    rotation_rpy_rad: Sequence[float] = (0.0, 0.0, 0.0),
+    translation_m: Sequence[float] | NDArray[np.float64] = (0.0, 0.0, 0.0),
+    rotation_rpy_rad: Sequence[float] | NDArray[np.float64] = (0.0, 0.0, 0.0),
     frame: ControlFrame = "world",
 ) -> Pose:
     """Apply a small relative transform from the world or current tool frame.

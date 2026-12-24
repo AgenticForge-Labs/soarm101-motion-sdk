@@ -26,7 +26,7 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import MappingProxyType
-from typing import Mapping, Sequence
+from typing import TYPE_CHECKING, Callable, Mapping, Sequence, Union, cast
 
 from soarm101_motion.broker_sdk import SDKAgentExecutor
 from soarm101_motion.broker_watchdog import BrokerWatchdog
@@ -46,11 +46,20 @@ from soarm101_motion.constants import (
     DEFAULT_MAX_TOOL_ANGULAR_SPEED_DEG_S,
 )
 
+if TYPE_CHECKING:
+    from soarm101_motion.choreography import ChoreographyPolicy, JointChoreography, JointTarget
+    from soarm101_motion.live_stream import JointEnvelope, LiveJointStream
+
+    # Operator-pinned catalog entries: programs, startup/named targets, live envelopes.
+    TrustedProgram = Union[JointChoreography, JointTarget, JointEnvelope]
+
 
 DEFAULT_BROKER_HOST = "127.0.0.1"
 
 
-def load_trusted_choreography_catalog(path: Path):
+def load_trusted_choreography_catalog(
+    path: Path,
+) -> tuple[ChoreographyPolicy, dict[str, TrustedProgram]]:
     """Load the typed immutable trusted choreography catalog used by broker entry points."""
     if path.stat().st_size > 262144:
         raise ValueError("trusted choreography catalog exceeds 256 KiB")
@@ -71,7 +80,7 @@ def load_trusted_choreography_catalog(path: Path):
     policy = ChoreographyPolicy(**policy_doc)
     if not isinstance(catalog_doc["programs"], list):
         raise ValueError("trusted choreography programs must be a list")
-    programs = {}
+    programs: dict[str, TrustedProgram] = {}
     for item in catalog_doc["programs"]:
         if not isinstance(item, dict) or set(item) != {"name", "robot_id", "calibration_id", "revision", "frames"}:
             raise ValueError("invalid choreography program fields")
@@ -385,8 +394,8 @@ class RobotBrokerService:
         catalog_paths: tuple[Path, Path, Path] | None = None,
         replay_policy: ReplayPolicy | None = None,
         trusted_host_token: str | None = None,
-        choreography_policy: object | None = None,
-        choreography_catalog: Mapping[str, object] | None = None,
+        choreography_policy: ChoreographyPolicy | None = None,
+        choreography_catalog: Mapping[str, TrustedProgram] | None = None,
     ) -> None:
         if allow_simulated_sdk_posts and not (
             isinstance(executor, SDKAgentExecutor) and executor.simulation
@@ -503,7 +512,7 @@ class RobotBrokerService:
         self._trusted_stop_responses: dict[str, BrokerResponse] = {}
         self._profile_provenance = self.profile.public()
         self._operation_lock = threading.Lock()
-        self._live_stream = None
+        self._live_stream: LiveJointStream | None = None
         # Native-session queued actions admitted before STOP must never run
         # after it, even if an action was waiting for this dispatch lock.
         self._sdk_stop_epoch = 0
@@ -514,7 +523,9 @@ class RobotBrokerService:
         # copied once at service construction and never derived from requests.
         self.trusted_host_token = trusted_host_token
         self._choreography_policy = choreography_policy
-        self._choreography_catalog = MappingProxyType(dict(choreography_catalog or {}))
+        self._choreography_catalog: Mapping[str, TrustedProgram] = MappingProxyType(
+            dict(choreography_catalog or {})
+        )
         if trusted_host_token is not None:
             from soarm101_motion.choreography import ChoreographyPolicy, JointChoreography
             trusted_executor_mode = (
@@ -678,7 +689,10 @@ class RobotBrokerService:
                     if epoch != self._sdk_stop_epoch:
                         raise PermissionError("request cancelled by a newer STOP")
                 from soarm101_motion.choreography import execute_trusted_choreography, execute_trusted_joint_target
-                execute = execute_trusted_joint_target if path.endswith("target") else execute_trusted_choreography
+                execute = cast(
+                    "Callable[..., dict[str, object]]",
+                    execute_trusted_joint_target if path.endswith("target") else execute_trusted_choreography,
+                )
                 result = execute(
                     self.executor, self.watchdog, self._choreography_policy, program,
                 )
@@ -692,7 +706,8 @@ class RobotBrokerService:
             action="trusted_target" if path.endswith("target") else "trusted_choreography",
             request=identity, ok=response.body.get("ok") is True,
             duration_s=time.monotonic() - started,
-            result=response.body.get("result"), error=response.body.get("error"))
+            result=cast("Mapping[str, object] | None", response.body.get("result")),
+            error=cast("str | None", response.body.get("error")))
         with self._replay_lock:
             self._replay_requests[request_id] = (identity, response)
         return response
@@ -757,7 +772,8 @@ class RobotBrokerService:
             response = BrokerResponse(HTTPStatus.CONFLICT, {"ok": False, "request_id": request_id, "error": str(exc)})
         self._record(request_id=request_id, action="trusted_cancel", request={"request_id": request_id},
                      ok=response.body.get("ok") is True, duration_s=time.monotonic() - started,
-                     result=response.body.get("result"), error=response.body.get("error"))
+                     result=cast("Mapping[str, object] | None", response.body.get("result")),
+            error=cast("str | None", response.body.get("error")))
         return response
 
     def _dispatch_live_stream(self, method: str, path: str,
@@ -789,7 +805,7 @@ class RobotBrokerService:
             if stream is None:
                 return reply(HTTPStatus.CONFLICT, {"ok": False, "error": "live stream is not active"})
             try:
-                return reply(HTTPStatus.OK, {"ok": True, "result": stream.set_offsets(payload["offsets_rad"])})
+                return reply(HTTPStatus.OK, {"ok": True, "result": stream.set_offsets(cast("list[float]", payload["offsets_rad"]))})
             except ValueError as exc:
                 return reply(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
             except (PermissionError, RuntimeError) as exc:
@@ -812,14 +828,15 @@ class RobotBrokerService:
                     if epoch != self._sdk_stop_epoch:
                         raise PermissionError("request cancelled by a newer STOP")
                 if path.endswith("open"):
-                    envelope = self._choreography_catalog.get(payload.get("name"))
+                    envelope = self._choreography_catalog.get(cast("str", payload.get("name")))
                     if (not isinstance(envelope, JointEnvelope)
                             or envelope.revision != payload.get("revision")):
                         raise PermissionError("unknown or stale operator-pinned envelope")
                     if self._live_stream is not None and self._live_stream.running:
                         raise PermissionError("a live stream is already open")
                     candidate = LiveJointStream(self.executor, self.watchdog,
-                                                self._choreography_policy, envelope)
+                                                cast("ChoreographyPolicy", self._choreography_policy),
+                                                envelope)
                     result = candidate.open()
                     self._live_stream = candidate
                 else:
@@ -833,7 +850,8 @@ class RobotBrokerService:
             response = BrokerResponse(HTTPStatus.CONFLICT, {"ok": False, "request_id": request_id, "error": str(exc)})
         self._record(request_id=request_id, action=action, request=dict(payload),
                      ok=response.body.get("ok") is True, duration_s=time.monotonic() - started,
-                     result=response.body.get("result"), error=response.body.get("error"))
+                     result=cast("Mapping[str, object] | None", response.body.get("result")),
+            error=cast("str | None", response.body.get("error")))
         return response
 
     @staticmethod

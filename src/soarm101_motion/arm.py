@@ -10,7 +10,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from math import pi
 from pathlib import Path
-from typing import Literal
+from typing import Literal, overload
 
 import numpy as np
 from scipy.spatial.transform import Rotation
@@ -1176,6 +1176,45 @@ class SOARM101:
     def stop_joint_stream(self, *, hold: bool = True) -> None:
         """End continuous streaming and optionally hold the measured pose."""
         self.motion.stop_joint_stream(hold=hold)
+
+    @overload
+    def play_trajectory(
+        self,
+        trajectory: Trajectory,
+        *,
+        speed_scale: float = ...,
+        move_to_start: bool = ...,
+        gripper_speed_raw: int | None = ...,
+        gripper_acceleration_raw: int | None = ...,
+        wait: Literal[True] = ...,
+        joint_only: bool = ...,
+    ) -> MotionResult: ...
+
+    @overload
+    def play_trajectory(
+        self,
+        trajectory: Trajectory,
+        *,
+        speed_scale: float = ...,
+        move_to_start: bool = ...,
+        gripper_speed_raw: int | None = ...,
+        gripper_acceleration_raw: int | None = ...,
+        wait: Literal[False],
+        joint_only: bool = ...,
+    ) -> MotionHandle[MotionResult]: ...
+
+    @overload
+    def play_trajectory(
+        self,
+        trajectory: Trajectory,
+        *,
+        speed_scale: float = ...,
+        move_to_start: bool = ...,
+        gripper_speed_raw: int | None = ...,
+        gripper_acceleration_raw: int | None = ...,
+        wait: bool,
+        joint_only: bool = ...,
+    ) -> MotionResult | MotionHandle[MotionResult]: ...
 
     def play_trajectory(
         self,
