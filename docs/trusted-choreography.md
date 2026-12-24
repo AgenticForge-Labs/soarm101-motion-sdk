@@ -172,8 +172,10 @@ closing or expired, are refused with 409.
 **Clamping and slewing.** Offsets are clamped to the envelope. The SDK slews its
 own command toward them under the pinned speed and acceleration with a braking
 margin, then writes each 20 Hz sample through the guarded joint stream (joint
-limits, step, speed and acceleration checks, feedback monitoring, workspace
-validation, watchdog checked every tick). A joint whose measured start is off
+limits, step, speed and acceleration checks, feedback monitoring, watchdog
+checked every tick). Workspace is validated for the envelope at open; per-tick
+workspace checks run only if `teleop_workspace_checks` is enabled (off by
+default). A joint whose measured start is off
 the centre, for example a zero-range joint a fraction of a degree away, is
 slewed back under the same limits instead of being snapped to the envelope: the
 hard bounds are widened just enough to contain the measured start and tighten

@@ -428,6 +428,9 @@ class LiveJointStream:
         from soarm101_motion.choreography import wait_until_settled
 
         with self.executor._dispatch_lock:
+            # A STOP that landed since the last tick already latched HOLD.
+            self.executor._require_active()
+            self.watchdog.check()
             self._arm.stop_joint_stream(hold=True)
             # A fault while settling raises into _run's failure path (STOP).
             settled = wait_until_settled(self.executor, self.watchdog, self._arm)

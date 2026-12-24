@@ -528,3 +528,15 @@ def test_feedback_is_null_then_reports_slew_limiting_and_tracking_error(tmp_path
         monkeypatch.setattr(arm, "stream_joint_target", lagging)
         stream._tick(far)
         assert stream.status()["tracking_error_rad"] == pytest.approx(0.01)
+
+
+def test_a_stream_ending_after_stop_does_not_latch_hold_again(host, monkeypatch):
+    service, executor, envelope, _program, _origin = host
+    assert open_stream(service, envelope).status == 200
+    stream = service._live_stream
+    held = []
+    monkeypatch.setattr(executor._session, "stop_joint_stream", lambda **_: held.append(1))
+    assert trusted(service, "stop", request_id="race").status == 200
+    with pytest.raises(PermissionError):
+        stream._finish()
+    assert held == []
