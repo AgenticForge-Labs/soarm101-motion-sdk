@@ -168,7 +168,7 @@ def _confirm(args: argparse.Namespace, word: str, message: str) -> bool:
 
 def _print_motion_result(result: MotionResult, *, as_json: bool) -> None:
     if as_json:
-        print(json.dumps(asdict(result), indent=2))
+        print(json.dumps(result.as_payload(), indent=2))
     else:
         print(result)
 
@@ -1451,8 +1451,8 @@ def _cmd_agent_go_pose(args: argparse.Namespace) -> int:
                 "pose": name,
                 "holding": True,
                 "authority": authority,
-                "arm": asdict(arm_result),
-                "gripper": asdict(gripper_result),
+                "arm": arm_result.as_payload(),
+                "gripper": gripper_result.as_payload(),
             },
             indent=2,
         )
@@ -1720,7 +1720,7 @@ def _cmd_agent_sleep(args: argparse.Namespace) -> int:
             **profile_kwargs,
         )
         arm.hold()
-    payload = asdict(result)
+    payload = result.as_payload()
     payload.update(
         {
             "action": "sleep",
@@ -1748,7 +1748,7 @@ def _cmd_agent_sleep_up(args: argparse.Namespace) -> int:
             **profile_kwargs,
         )
         arm.hold()
-    payload = asdict(result)
+    payload = result.as_payload()
     payload.update(
         {
             "action": "sleep_up",

@@ -21,6 +21,7 @@ from soarm101_motion.choreography import (
     preflight_joint_target,
     preflight_choreography,
 )
+from soarm101_motion import SOARM101
 from soarm101_motion.config import SOARM101Config
 from soarm101_motion.constants import ARM_JOINTS
 from soarm101_motion.exceptions import SafetyViolationError
@@ -512,3 +513,22 @@ def test_a_fault_while_settling_goes_through_the_stop_path(supervised, monkeypat
             target, cfg = target_and_policy(arm)
             execute_trusted_joint_target(executor, watchdog, cfg, target)
     assert arm.backend.stop_count >= 1 and watchdog.status["state"] == "stopped"
+
+
+def test_start_outside_the_controller_tolerance_is_refused_in_preflight():
+    """It must not pass on the policy tolerance alone and then fail as a motion."""
+    arm = SOARM101.simulated(config=SOARM101Config(robot_id="so101"), realtime=False)
+    arm.connect()
+    try:
+        measured = arm.get_joint_positions().positions
+        start = [measured[name] for name in ARM_JOINTS]
+        gap = arm.config.joint_position_tolerance_rad + 0.01
+        start[0] += gap
+        program = JointChoreography.author("off", "so101", "simulation", (
+            JointFrame(0, tuple(start)), JointFrame(1, tuple(start))))
+        policy = ChoreographyPolicy("so101", "simulation", (program.revision,),
+                                    max_start_error_rad=gap + 0.01)
+        with pytest.raises(PermissionError, match="measured start differs"):
+            preflight_choreography(arm, program, policy)
+    finally:
+        arm.disconnect()

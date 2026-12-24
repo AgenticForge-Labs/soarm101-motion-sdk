@@ -134,6 +134,40 @@ class RecordedPlan:
     pre_roll: PlannedPath | None = None
 
 
+# Ramp lengths (command ticks) tried, shortest first, by a soft cancel.
+SOFT_CANCEL_RAMP_TICKS = (5, 8, 12, 16, 24, 32, 48, 64)
+_SOFT_CANCEL_BOUND_MARGIN_RAD = 1e-9
+
+
+class SoftCancelSlot:
+    """One motion's soft-cancel request. Created with the motion, dropped with it.
+
+    A request only records limits; the executing motion decides at its next
+    command tick whether it can honour it. It is a convenience, never a STOP.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._request: tuple[float, float] | None = None
+        self._closed = False
+
+    def request(self, max_speed: float, max_acceleration: float) -> bool:
+        with self._lock:
+            if self._closed:
+                return False
+            self._request = (max_speed, max_acceleration)
+            return True
+
+    def peek(self) -> tuple[float, float] | None:
+        with self._lock:
+            return self._request
+
+    def close(self) -> None:
+        with self._lock:
+            self._closed = True
+            self._request = None
+
+
 @dataclass
 class StreamReversalGrace:
     expires_sample: int
@@ -178,6 +212,7 @@ class MotionController:
         # and must retain the existing emergency fallback STOP.
         self._stop_owned_events: set[threading.Event] = set()
         self._joint_stream: JointStreamState | None = None
+        self._soft_cancel: SoftCancelSlot | None = None
         self._feedback_callback: Callable[[Mapping[str, float]], None] | None = None
         self._tool_feedback_callback: Callable[[float], None] | None = None
 
@@ -234,6 +269,100 @@ class MotionController:
             self._stop_owned_events.discard(handle._cancel_event)
             if self._active_handle is handle:
                 self._active_handle = None
+                # A request belongs to one motion and can never reach the next.
+                if self._soft_cancel is not None:
+                    self._soft_cancel.close()
+                self._soft_cancel = None
+
+    def request_soft_cancel(self, *, max_speed: float, max_acceleration: float) -> bool:
+        """Ask the in-flight recorded joint-only program to decelerate along its path.
+
+        Returns False when no eligible motion is in flight (none, a stream, a
+        non-recorded move, or one already cancelled/STOPped). Records the request
+        only: no bus I/O, no waiting on the motion. The program decides at its next
+        tick; it may still finish normally. Not a STOP and not safety-rated.
+        """
+        for name, value in (("speed", max_speed), ("acceleration", max_acceleration)):
+            if (isinstance(value, bool) or not isinstance(value, (int, float))
+                    or not math.isfinite(value) or value <= 0.0):
+                raise InvalidCommandError(f"soft cancel {name} limit must be positive and finite")
+        with self._state_lock:
+            handle, slot = self._active_handle, self._soft_cancel
+            if (handle is None or slot is None or handle.done
+                    or handle._cancel_event.is_set()):
+                return False
+            return slot.request(float(max_speed), float(max_acceleration))
+
+    def _plan_soft_cancel_ramp(
+        self,
+        samples: Sequence[Mapping[str, float]],
+        index: int,
+        *,
+        max_speed: float,
+        max_acceleration: float,
+    ) -> tuple[dict[str, float], ...] | None:
+        """Return the commands for ticks ``index``... of a decelerating path walk.
+
+        ``index - 1`` was the last commanded sample. A path parameter ``u`` (sample
+        units) starts there at one sample per tick and its rate falls along a
+        half-cosine to zero over N ticks: never increasing, never reversing, never
+        past the last sample. Commands interpolate the original samples at ``u``, so
+        the arm stays on the validated path. The first N whose whole sequence (the
+        two samples already commanded before it, the ramp, two repeated end samples)
+        passes the controller's own validators at the lower of the requested and
+        configured limits wins. None means: let the program finish normally.
+        """
+        if index < 2:
+            return None
+        matrix = np.array([[float(sample[name]) for name in ARM_JOINTS] for sample in samples])
+        last = len(matrix) - 1
+        lower = matrix.min(axis=0) - _SOFT_CANCEL_BOUND_MARGIN_RAD
+        upper = matrix.max(axis=0) + _SOFT_CANCEL_BOUND_MARGIN_RAD
+        # The plan's own extent bounds the path, so a measured start resting just
+        # past a software limit is not rejected by the ordinary limit table.
+        bounds = {
+            name: (float(lower[column]), float(upper[column]))
+            for column, name in enumerate(ARM_JOINTS)
+        }
+        speed_limit = min(max_speed, self.config.max_joint_speed)
+        acceleration_limit = min(max_acceleration, self.config.max_joint_acceleration)
+        entry = matrix[index - 2 : index]
+        interval = 1.0 / self.config.command_frequency_hz
+        for ticks in SOFT_CANCEL_RAMP_TICKS:
+            tick = np.arange(1, ticks + 1)
+            rate = 0.5 * (1.0 + np.cos(np.pi * tick / ticks))
+            u = (index - 1) + np.cumsum(rate)
+            if u[-1] > last or ticks > last - index:
+                # Longer ramps only travel further, and a ramp that would not end
+                # before the program's own last command gains nothing.
+                break
+            low = np.minimum(np.floor(u).astype(int), last - 1)
+            frac = (u - low)[:, None]
+            ramp = matrix[low] * (1.0 - frac) + matrix[low + 1] * frac
+            sequence = np.vstack([entry, ramp, ramp[-1:], ramp[-1:]])
+            # Cheap vectorised pre-screen with the validators' own thresholds; the
+            # real validators below remain the authority for anything it passes.
+            step = np.diff(sequence, axis=0)
+            accel = np.diff(step, axis=0) / interval**2
+            if (np.abs(step).max() / interval > speed_limit * 1.001
+                    or np.abs(accel).max() > acceleration_limit * 1.001
+                    or np.abs(step).max() > self.config.max_command_step_radians):
+                continue
+            candidate = [
+                {name: float(row[column]) for column, name in enumerate(ARM_JOINTS)}
+                for row in sequence
+            ]
+            try:
+                self._validate_samples(
+                    candidate,
+                    speed_limit=speed_limit,
+                    acceleration_limit=acceleration_limit,
+                    limits=bounds,
+                )
+            except SafetyViolationError:
+                continue
+            return tuple(candidate[2 : 2 + ticks])
+        return None
 
     def _needs_fallback_stop(self, cancel_event: threading.Event) -> bool:
         with self._state_lock:
@@ -2068,9 +2197,13 @@ class MotionController:
         gripper_speed_raw: int | None = None,
         gripper_acceleration_raw: int | None = None,
         joint_only: bool = False,
+        soft_cancel: SoftCancelSlot | None = None,
     ) -> MotionResult:
         samples = plan.command_samples
         gripper_samples = plan.gripper_samples
+        commands: Sequence[Mapping[str, float]] = samples
+        cancelled = False
+        cancel_considered = False
         try:
             self._check_cancelled(cancel_event, "recorded trajectory cancelled")
             if not joint_only:
@@ -2098,8 +2231,24 @@ class MotionController:
             previous_command = samples[0]
             previous_actual = self.backend.read_joint_positions()
             self._publish_feedback(previous_actual)
-            for index, command in enumerate(samples[1:], start=1):
+            index = 0
+            while (index := index + 1) < len(commands):
                 self._check_cancelled(cancel_event, "recorded trajectory cancelled")
+                if soft_cancel is not None and not cancel_considered:
+                    request = soft_cancel.peek()
+                    if request is not None and index >= 2:
+                        # Planned once, before this tick's sleep, from already
+                        # validated samples only; failure just lets the program
+                        # finish normally (it ends at rest).
+                        cancel_considered = True
+                        ramp = self._plan_soft_cancel_ramp(
+                            samples, index,
+                            max_speed=request[0], max_acceleration=request[1],
+                        )
+                        if ramp is not None:
+                            commands = (*samples[:index], *ramp)
+                            cancelled = True
+                command = commands[index]
                 lateness = self._sleep_until(started + index / frequency)
                 if lateness > self.config.max_command_lateness_s:
                     raise MotionTimeoutError(
@@ -2118,7 +2267,7 @@ class MotionController:
                         speed_raw=gripper_speed_raw,
                         acceleration_raw=gripper_acceleration_raw,
                     )
-                if index % monitor_every == 0 or index == len(samples) - 1:
+                if index % monitor_every == 0 or index == len(commands) - 1:
                     previous_actual = self._monitor_motion(
                         command,
                         previous_command,
@@ -2128,7 +2277,7 @@ class MotionController:
                     self._publish_tool_feedback(actual_gripper)
                     previous_command = command
 
-            settled = self._wait_for_settle(samples[-1], cancel_event)
+            settled = self._wait_for_settle(commands[-1], cancel_event)
             actual_gripper = self.backend.read_tool_position(STOCK_GRIPPER)
             self._publish_tool_feedback(actual_gripper)
             if abs(actual_gripper - gripper_samples[-1]) > 0.05:
@@ -2141,6 +2290,7 @@ class MotionController:
                 settled.completed,
                 settled.message,
                 {**settled.final_positions, STOCK_GRIPPER: actual_gripper},
+                cancelled=cancelled,
             )
         except BaseException:
             if self._needs_fallback_stop(cancel_event):
@@ -2149,6 +2299,9 @@ class MotionController:
                 except Exception:
                     pass
             raise
+        finally:
+            if soft_cancel is not None:
+                soft_cancel.close()
 
     def _start_locked(
         self,
@@ -2574,6 +2727,11 @@ class MotionController:
                 move_to_start=move_to_start,
                 tcp=tcp,
             )
+            # Only a joint-only program can be soft-cancelled: it never writes the
+            # gripper, so a deceleration along the joint path leaves nothing else
+            # mid-flight. Programs with a pre-roll are not eligible. The slot lives
+            # and dies with this motion.
+            slot = SoftCancelSlot() if joint_only and plan.pre_roll is None else None
             handle = self._start_locked(
                 lambda event: self._execute_recorded(
                     plan,
@@ -2581,8 +2739,10 @@ class MotionController:
                     gripper_speed_raw=gripper_speed_raw,
                     gripper_acceleration_raw=gripper_acceleration_raw,
                     joint_only=joint_only,
+                    soft_cancel=slot,
                 )
             )
+            self._soft_cancel = slot
         return handle.wait() if wait else handle
 
     def stop(self, *, wait: bool = True) -> None:

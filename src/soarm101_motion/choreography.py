@@ -303,7 +303,9 @@ def preflight_choreography(
     actual = arm.get_joint_positions().positions
     entry = dict(zip(ARM_JOINTS, pattern.frames[0].joints_rad, strict=True))
     start_error = max(abs(float(actual[name]) - entry[name]) for name in ARM_JOINTS)
-    if start_error > policy.max_start_error_rad:
+    # The controller applies its own start tolerance at play time, where a refusal
+    # counts as a failed motion and ends the session. Refuse here instead.
+    if start_error > min(policy.max_start_error_rad, arm.config.joint_position_tolerance_rad):
         raise PermissionError("measured start differs from approved choreography entry")
     gripper = float(arm.tool.get_position())
     if not math.isfinite(gripper) or not 0 <= gripper <= 1:
@@ -537,8 +539,10 @@ def execute_trusted_joint_target(
                 final = result.final_positions
                 if (not set(ARM_JOINTS) <= set(final)
                         or any(not math.isfinite(final[joint]) for joint in ARM_JOINTS)
-                        or max(abs(final[joint] - target.joints_rad[index])
-                               for index, joint in enumerate(ARM_JOINTS)) > policy.max_start_error_rad):
+                        # A soft-cancelled target deliberately stops short of its
+                        # endpoint; every other result must still arrive.
+                        or (not result.cancelled and max(abs(final[joint] - target.joints_rad[index])
+                               for index, joint in enumerate(ARM_JOINTS)) > policy.max_start_error_rad)):
                     raise RuntimeError("SDK target completion is outside the reviewed choreography entry tolerance")
                 finished = True
             settled = wait_until_settled(executor, watchdog, arm)
@@ -547,7 +551,9 @@ def execute_trusted_joint_target(
                 "revision": start.revision, "name": start.name,
                 "robot_id": start.robot_id, "calibration_id": start.calibration_id,
                 "session_id": executor.session_id,
-                "status": "sdk_execution_completed_physical_settling_not_certified",
+                "status": ("cancelled_holding_on_path" if result.cancelled
+                           else "sdk_execution_completed_physical_settling_not_certified"),
+                "cancelled": result.cancelled,
                 "settled": settled,
                 "preflight": start.report(),
                 "final_joint_positions_rad": dict(result.final_positions),
@@ -651,7 +657,9 @@ def execute_trusted_choreography(
                 "revision": start.revision, "name": start.name,
                 "robot_id": start.robot_id, "calibration_id": start.calibration_id,
                 "session_id": executor.session_id,
-                "status": "sdk_execution_completed_physical_settling_not_certified",
+                "status": ("cancelled_holding_on_path" if result.cancelled
+                           else "sdk_execution_completed_physical_settling_not_certified"),
+                "cancelled": result.cancelled,
                 "settled": settled,
                 "preflight": start.report(),
                 "final_joint_positions_rad": dict(result.final_positions),

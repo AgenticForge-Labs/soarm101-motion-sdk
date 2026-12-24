@@ -633,9 +633,11 @@ class RobotBrokerService:
             return self._dispatch_live_stream(method, path, payload)
         if method.upper() != "POST" or path not in {
             "/v1/trusted/choreography", "/v1/trusted/target", "/v1/trusted/stop",
+            "/v1/trusted/cancel",
         }:
             return BrokerResponse(HTTPStatus.NOT_FOUND, {"ok": False, "error": "unknown trusted endpoint"})
-        expected = {"request_id", "name", "revision"} if not path.endswith("stop") else {"request_id"}
+        expected = ({"request_id"} if path.endswith(("stop", "cancel"))
+                    else {"request_id", "name", "revision"})
         if set(payload) != expected:
             return BrokerResponse(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "unexpected trusted request fields"})
         request_id = payload.get("request_id")
@@ -643,6 +645,8 @@ class RobotBrokerService:
             return BrokerResponse(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "bounded request_id required"})
         if path.endswith("stop"):
             return self._dispatch_trusted_stop(request_id)
+        if path.endswith("cancel"):
+            return self._dispatch_trusted_cancel(request_id)
         identity = dict(payload)
         # Share the existing bounded per-session idempotency table used by
         # trusted replay requests, including cross-operation ID collision fencing.
@@ -711,6 +715,49 @@ class RobotBrokerService:
                     request_id not in self._trusted_stop_responses
                     and len(self._trusted_stop_responses) < 1000):
                 self._trusted_stop_responses[request_id] = response
+        return response
+
+    def _dispatch_trusted_cancel(self, request_id: str) -> BrokerResponse:
+        """Soft cancel of the in-flight pinned program; trusted host only.
+
+        NOT a STOP and not safety-rated: it asks the program to decelerate to a hold
+        along its own validated path and may be ignored (the program then finishes).
+        The in-flight program holds ``_operation_lock`` and the executor dispatch
+        lock, so this takes neither, only records a request, and never uses the
+        motion request-ID table. STOP always wins and is never delayed by this.
+        """
+        started = time.monotonic()
+        try:
+            if not isinstance(self.executor, SDKAgentExecutor) or self.watchdog is None:
+                raise PermissionError("persistent SDK executor/watchdog unavailable")
+            # status is read without check(): a cancel request must not itself trip
+            # the watchdog or start STOP. A trip/STOP is terminal for the session.
+            if self.watchdog.status["state"] in {"tripped", "stopped"}:
+                raise PermissionError("STOP or watchdog trip already occurred; soft cancel refused")
+            self.executor._require_active()
+            arm = self.executor._session
+            policy = self._choreography_policy
+            accepted = bool(
+                arm is not None and policy is not None
+                and arm.motion.request_soft_cancel(
+                    max_speed=math.radians(policy.max_speed_deg_s),
+                    max_acceleration=math.radians(policy.max_acceleration_deg_s2),
+                )
+            )
+            detail = (
+                "soft cancel recorded; the program's own reply reports whether it was "
+                "cancelled or finished" if accepted
+                else "no pinned program is in flight (a live stream is ended with stream/close)"
+            )
+            response = BrokerResponse(HTTPStatus.OK, {
+                "ok": True, "request_id": request_id,
+                "result": {"accepted": accepted, "detail": detail},
+            })
+        except (PermissionError, RuntimeError, ValueError, OSError, SOARM101Error) as exc:
+            response = BrokerResponse(HTTPStatus.CONFLICT, {"ok": False, "request_id": request_id, "error": str(exc)})
+        self._record(request_id=request_id, action="trusted_cancel", request={"request_id": request_id},
+                     ok=response.body.get("ok") is True, duration_s=time.monotonic() - started,
+                     result=response.body.get("result"), error=response.body.get("error"))
         return response
 
     def _dispatch_live_stream(self, method: str, path: str,

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field, fields
 from typing import Mapping
 
 import numpy as np
@@ -85,12 +85,28 @@ class HardwareState:
     fault_message: str | None = None
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, repr=False)
 class MotionResult:
     accepted: bool
     completed: bool
     message: str | None = None
     final_positions: Mapping[str, float] = field(default_factory=dict)
+    # True only when a trusted host's soft cancel decelerated a recorded
+    # joint-only program to a hold along its validated path. Never a STOP.
+    cancelled: bool = False
+
+    def __repr__(self) -> str:
+        # Keep the pre-existing text for every ordinary result.
+        shown = [f for f in fields(self) if f.name != "cancelled" or self.cancelled]
+        body = ", ".join(f"{f.name}={getattr(self, f.name)!r}" for f in shown)
+        return f"MotionResult({body})"
+
+    def as_payload(self) -> dict[str, object]:
+        """``asdict`` that omits ``cancelled`` unless set, so pinned payloads stay unchanged."""
+        payload = asdict(self)
+        if not self.cancelled:
+            payload.pop("cancelled")
+        return payload
 
 
 @dataclass(frozen=True)
