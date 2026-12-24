@@ -274,7 +274,8 @@ class TrustedHostMixin:
                     if epoch != self._sdk_stop_epoch:
                         raise PermissionError("request cancelled by a newer STOP")
                 if path.endswith("open"):
-                    envelope = self._choreography_catalog.get(cast("str", payload.get("name")))
+                    name = payload.get("name")
+                    envelope = self._choreography_catalog.get(name) if isinstance(name, str) else None
                     if (not isinstance(envelope, JointEnvelope)
                             or envelope.revision != payload.get("revision")):
                         raise PermissionError("unknown or stale operator-pinned envelope")

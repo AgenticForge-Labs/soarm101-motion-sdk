@@ -1152,7 +1152,7 @@ class SOARM101:
         ignore it; follower callers should use it instead of taking another
         measurement after stream startup.
         """
-        if self.tool.is_moving:
+        if getattr(self.tool, "is_moving", False):
             self._stop_tool(wait=True)
         return self.motion.start_joint_stream(
             frequency_hz=frequency_hz,
@@ -1232,7 +1232,7 @@ class SOARM101:
             trajectory.metadata,
             artifact_label="recorded trajectory",
         )
-        if self.tool.is_moving:
+        if getattr(self.tool, "is_moving", False):
             self._stop_tool(wait=True)
         return self.motion.play_trajectory(
             trajectory,

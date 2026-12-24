@@ -299,7 +299,9 @@ def preflight_choreography(
         raise PermissionError("a live joint stream is open; close it before running a program")
     if not simulation and not state.torque_enabled:
         raise PermissionError("physical choreography requires existing human torque HOLD")
-    if cast("SO101Gripper", arm.tool).is_moving:
+    if not hasattr(arm.tool, "get_position"):
+        raise PermissionError("trusted choreography requires the stock gripper to report its position")
+    if getattr(arm.tool, "is_moving", False):
         raise PermissionError("tool is already moving; choreography never commands gripper")
     actual = arm.get_joint_positions().positions
     entry = dict(zip(ARM_JOINTS, pattern.frames[0].joints_rad, strict=True))

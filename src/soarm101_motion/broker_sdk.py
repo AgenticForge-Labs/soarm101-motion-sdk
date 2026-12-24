@@ -851,7 +851,10 @@ class SDKAgentExecutor:
             gripper_target = self._text(request, "target")
             if gripper_target not in ("open", "close"):
                 raise ValueError("gripper target must be 'open' or 'close'")
-            closed = float(cast("float", arm.get_sleep_gripper_position()))
+            calibrated_closed = arm.get_sleep_gripper_position()
+            if calibrated_closed is None:
+                raise ValueError("gripper action requires the stock gripper")
+            closed = float(calibrated_closed)
             position = closed if gripper_target == "close" else 1.0 - closed
             arm.enable()
             result = SDK_CAPABILITIES.dispatch(

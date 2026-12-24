@@ -540,3 +540,21 @@ def test_a_stream_ending_after_stop_does_not_latch_hold_again(host, monkeypatch)
     with pytest.raises(PermissionError):
         stream._finish()
     assert held == []
+
+
+@pytest.mark.parametrize("name", [["presence"], {"a": 1}, 3, None])
+def test_open_with_a_non_string_name_is_refused(host, name):
+    service, _executor, envelope, *_ = host
+    assert post(service, "open", request_id="n", name=name, revision=envelope.revision).status == 409
+
+
+def test_a_tool_without_gripper_feedback_is_refused_cleanly(host, monkeypatch):
+    from soarm101_motion.tools import PassiveTool
+
+    service, executor, _envelope, program, _origin = host
+    monkeypatch.setattr(executor._session, "tool", PassiveTool("probe"))
+    reply = trusted(service, "choreography", request_id="p", name=program.name, revision=program.revision)
+    assert reply.status == 409 and "stock gripper" in reply.body["error"]
+    with pytest.raises(ValueError, match="stock gripper"):
+        executor.execute("gripper", {"target": "close"})
+    assert service.watchdog.status["state"] == "watching"

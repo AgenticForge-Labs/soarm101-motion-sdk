@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- Answer a non-string live stream name with 409, and refuse choreography or a
+  gripper action cleanly when the installed tool is not the stock gripper,
+  instead of raising an unhandled `TypeError` or `AttributeError`.
+- Split `broker.py`: trusted-host methods, HTTP servers and the response type now
+  live in `broker_trusted.py`, `broker_http.py` and `broker_response.py`. Existing
+  imports from `soarm101_motion.broker` still work.
+- Type-check the broker, stream, choreography, daemon and controller modules in CI
+  through `scripts/typecheck.sh`.
 - Refuse a pinned program in preflight when the measured start is outside the
   controller's own position tolerance. Previously a start inside the policy's
   tolerance but outside the controller's passed preflight, failed at play time
